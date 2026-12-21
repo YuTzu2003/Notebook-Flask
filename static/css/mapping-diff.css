@@ -1,0 +1,100 @@
+.mapping-diff-page {
+    margin-top: 90px;
+    padding-bottom: 90px;
+}
+
+.pdf-comparison { scroll-margin-top: 90px; }
+.pdf-comparison-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.pdf-comparison-grid iframe { width: 100%; height: 72vh; border: 1px solid #ced4da; border-radius: .4rem; }
+@media (max-width: 768px) { .pdf-comparison-grid { grid-template-columns: 1fr; } }
+
+.mapping-diff-page .summary-label {
+    color: #6c757d;
+    font-size: .82rem;
+    margin-right: .45rem;
+}
+
+.mapping-diff-page .diff-summary strong {
+    color: #1f2937;
+    font-size: 1.15rem;
+}
+
+.change-card {
+    overflow: hidden;
+    scroll-margin-top: 90px;
+}
+
+.change-number {
+    color: #6c757d;
+    font-size: .82rem;
+    font-weight: 700;
+}
+
+.change-kind-新增 {
+    background-color: #d8efff;
+    color: #135a7b;
+}
+
+.change-kind-刪除 {
+    background-color: #fff0c2;
+    color: #795b00;
+}
+
+.change-kind-修改 {
+    background-color: #e1eaff;
+    color: #254b86;
+}
+
+.diff-side {
+    min-height: 130px;
+}
+
+.diff-old {
+    background: #fffaf0;
+    border-right: 1px solid #e5e7eb;
+}
+
+.diff-new {
+    background: #f3f9ff;
+}
+
+.diff-side-title {
+    border-bottom: 1px solid rgba(0, 0, 0, .08);
+    color: #5b6470;
+    font-size: .8rem;
+    font-weight: 700;
+    padding: .6rem .9rem;
+}
+
+.diff-side pre {
+    color: #1f2937;
+    font-family: inherit;
+    font-size: .91rem;
+    line-height: 1.65;
+    margin: 0;
+    max-height: 420px;
+    overflow: auto;
+    padding: .9rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.change-text { border-radius: .2rem; padding: .05rem .1rem; font-weight: 700; }
+.old-change { background: #ffcf83; color: #482800; }
+.new-change { background: #9edaf4; color: #003b59; }
+.change-empty { color: #6c757d; font-size: .85em; }
+
+.change-card.is-current {
+    box-shadow: 0 0 0 .2rem rgba(13, 110, 253, .18), 0 .25rem .75rem rgba(0, 0, 0, .08) !important;
+}
+
+.change-card.is-hidden {
+    display: none;
+}
+
+@media (max-width: 991.98px) {
+    .diff-old {
+        border-bottom: 1px solid #e5e7eb;
+        border-right: 0;
+    }
+}

@@ -6,7 +6,7 @@ import re
 from rapidfuzz import process, fuzz
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from modules.mapping.blank_pages import handle_blank_pages
+from modules.mapping.blank_pages import handle_blank_pages, get_blanks
 # 目錄比對 (TOC 抽取 + 匹配)
 def toc_mapping(old_pdf, new_pdf, toc_pages="auto", offset_input="auto", max_search_pages=15):
 
@@ -114,96 +114,70 @@ def toc_mapping(old_pdf, new_pdf, toc_pages="auto", offset_input="auto", max_sea
 
 # 頁面內容抽取
 def extract_text(pdf_path, header_ratio=0.1, footer_ratio=0.1):
-    doc = fitz.open(pdf_path)
-    data = []
-    for i, page in enumerate(doc):
-        w, h = page.rect.width, page.rect.height
-        clip = fitz.Rect(0, h * header_ratio, w, h * (1 - footer_ratio))
-        text = re.sub(r'\s+', ' ', page.get_text("text", clip=clip)).strip()
-        if text:
-            data.append({"page_num": i + 1, "content": text})
-    doc.close()
-    return pd.DataFrame(data)
+    from modules.mapping.text_content import page_text
+    with fitz.open(pdf_path) as doc:
+        rows = [{"page_num": i + 1, "content": page_text(page)}
+                for i, page in enumerate(doc)]
+    return pd.DataFrame([r for r in rows if r["content"]],
+                        columns=["page_num", "content"])
 
 
-# DP單調對齊 (目錄範圍約束)
 def dp_align(df_old, df_new, df_toc):
-    vectorizer = TfidfVectorizer().fit(df_new['content'].tolist() + df_old['content'].tolist())
-    tfidf_old = vectorizer.transform(df_old['content'].tolist())
-    tfidf_new = vectorizer.transform(df_new['content'].tolist())
+    """Ordered one-to-one alignment with explicit gaps for additions/deletions.
 
-    N, M = len(df_old), len(df_new)
-    S = cosine_similarity(tfidf_old, tfidf_new)
-
-    # 目錄範圍罰分
-    for i in range(N):
-        old_page = df_old.iloc[i]['page_num']
-        toc_row = df_toc[(df_toc['Old_Start_Page'] <= old_page) &(df_toc['Old_End_Page'] >= old_page) &(df_toc['Status'].isin(["Matched", "Modified"]))]
-        if not toc_row.empty:
-            ns, ne = int(toc_row.iloc[0]['New_Start_Page']), int(toc_row.iloc[0]['New_End_Page'])
-            for j in range(M):
-                if not (ns <= df_new.iloc[j]['page_num'] <= ne):
-                    S[i][j] -= 5.0
-    # DP
-    dp = np.full((N, M), -np.inf)
-    parent = np.zeros((N, M), dtype=int)
-    for j in range(M):
-        dp[0][j] = S[0][j]
-
-    for i in range(1, N):
-        running_max = -np.inf
-        for j in range(M):
-            best_val, best_k = dp[i - 1][j] - 0.05, j
-
-            if j >= 1 and dp[i - 1][j - 1] > best_val:
-                best_val, best_k = dp[i - 1][j - 1], j - 1
-
-            if j >= 2:
-                val_k = dp[i - 1][j - 2] + 0.2 * (j - 2)
-                if val_k > running_max:
-                    running_max = val_k
-                if running_max - 0.2 * j + 0.2 > best_val:
-                    best_jump, best_jump_k = -np.inf, j - 2
-                    for k in range(j - 2, -1, -1):
-                        score = dp[i - 1][k] - 0.2 * (j - k - 1)
-                        if score > best_jump:
-                            best_jump, best_jump_k = score, k
-                        if score < best_jump - 2.0:
-                            break
-                    if best_jump > best_val:
-                        best_val, best_k = best_jump, best_jump_k
-
-            dp[i][j] = S[i][j] + best_val
-            parent[i][j] = best_k
-
-    # 回溯
-    path, curr = [], np.argmax(dp[N - 1])
-    for i in range(N - 1, -1, -1):
-        path.append(curr)
-        curr = parent[i][curr]
-    path.reverse()
-
-    # 建立結果
-    results = []
-    for i in range(N):
-        old_page = df_old.iloc[i]['page_num']
-        new_page = df_new.iloc[path[i]]['page_num']
-        sim = round(float(S[i][path[i]]), 4)
-        toc_row = df_toc[(df_toc['Old_Start_Page'] <= old_page) &(df_toc['Old_End_Page'] >= old_page) &(df_toc['Status'].isin(["Matched", "Modified"]))]
-        mode = f"Local (TOC: {toc_row.iloc[0]['New_TOC']})" if not toc_row.empty else "Global"
-        results.append({"Old_Page": old_page, "New_Page": new_page, "Similarity": sim, "Mode": mode})
-    return pd.DataFrame(results)
+    Character similarity works for Chinese without word segmentation. TOC is
+    deliberately not a hard constraint: tables can look like TOC entries and
+    previously forced entire chapters onto one page.
+    """
+    from rapidfuzz.fuzz import ratio
+    columns = ["Old_Page", "New_Page", "Similarity", "Mode"]
+    n, m = len(df_old), len(df_new)
+    scores = np.array([[ratio(a, b) / 100 for b in df_new.content]
+                       for a in df_old.content]).reshape(n, m)
+    dp = np.full((n + 1, m + 1), -np.inf)
+    parent = np.zeros((n + 1, m + 1), dtype=np.uint8)
+    dp[0, :] = -0.3 * np.arange(m + 1)
+    dp[:, 0] = -0.3 * np.arange(n + 1)
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            # Scores below .35 are less useful than leaving both unmatched.
+            choices = (dp[i-1, j-1] + 2 * scores[i-1, j-1] - 1.3,
+                       dp[i-1, j] - .3, dp[i, j-1] - .3)
+            move = int(np.argmax(choices))
+            dp[i, j], parent[i, j] = choices[move], move
+    rows, i, j = [], n, m
+    while i or j:
+        move = int(parent[i, j]) if i and j else (1 if i else 2)
+        if move == 0:
+            sim = float(scores[i-1, j-1])
+            rows.append({"Old_Page": int(df_old.iloc[i-1].page_num),
+                         "New_Page": int(df_new.iloc[j-1].page_num),
+                         "Similarity": round(sim, 4), "Mode": "Global"})
+            i -= 1
+            j -= 1
+        elif move == 1:
+            i -= 1
+        else:
+            j -= 1
+    return pd.DataFrame([r for r in rows[::-1] if r["Similarity"] >= .5], columns=columns)
 
 
 # 整合流程
 def UseMapping(old_pdf_path, new_pdf_path, output_csv, output_pdf):
-    df_toc, old_total, new_total_orig = toc_mapping(old_pdf_path, new_pdf_path)
+    # Content alignment must not depend on heuristic TOC extraction.
+    df_toc = pd.DataFrame()
+    with fitz.open(old_pdf_path) as doc:
+        old_total = len(doc)
+    with fitz.open(new_pdf_path) as doc:
+        new_total_orig = len(doc)
     df_old = extract_text(old_pdf_path)
     df_new = extract_text(new_pdf_path)
+    if df_old.empty or df_new.empty:
+        raise ValueError("文件沒有可擷取的文字，請先對掃描 PDF 執行 OCR，再進行版本比對。")
     old_content = set(df_old['page_num'].tolist())
     new_content = set(df_new['page_num'].tolist())
-    old_blanks = set(range(1, old_total + 1)) - old_content
-    new_blanks = set(range(1, new_total_orig + 1)) - new_content
+    old_blanks = set(get_blanks(old_pdf_path))
+    new_blanks = set(get_blanks(new_pdf_path))
 
     content_df = dp_align(df_old, df_new, df_toc)
     matched_blanks, inserted_blanks, shift_map, new_total = handle_blank_pages(old_blanks, new_blanks, content_df, new_pdf_path, output_pdf)
@@ -224,7 +198,7 @@ def UseMapping(old_pdf_path, new_pdf_path, output_csv, output_pdf):
             rows.append({
                 "Old_Page": old_page, "New_Page": adj,
                 "Similarity": sim, "Mode": r['Mode'],
-                "Confidence": conf, "Note": ""
+                "Confidence": conf, "Note": "請核對跨頁內容" if conf != "High" else ""
             })
 
         elif old_page in blank_match:
@@ -252,7 +226,7 @@ def UseMapping(old_pdf_path, new_pdf_path, output_csv, output_pdf):
             rows.append({
                 "Old_Page": old_page, "New_Page": None,
                 "Similarity": 0, "Mode": "Unmatched",
-                "Confidence": "Low", "Note": ""
+                "Confidence": "Low", "Note": "未可靠配對，請人工確認"
             })
 
     result_df = pd.DataFrame(rows).sort_values("Old_Page").reset_index(drop=True)

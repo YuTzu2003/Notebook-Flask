@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}網頁差異比對 - PDF做筆記{% endblock %}
+{% block extra_css %}
+<link rel="stylesheet" href="/static/css/mapping-diff.css">
+{% endblock %}
+
+{% block content %}
+<main class="container-fluid px-4 px-lg-5 mx-xl-3 mapping-diff-page">
+    <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
+        <div>
+            <a class="small text-decoration-none text-secondary" href="{{ url_for('bp_mapping.mapping_page') }}">
+                <i class="bi bi-arrow-left me-1"></i>返回版本比對
+            </a>
+            <h3 class="fw-bold mt-2 mb-1">網頁差異比對</h3>
+            <div class="text-muted small text-break">
+                {{ record.OldFileName }} <span class="mx-2">→</span> {{ record.NewFileName }}
+            </div>
+        </div>
+        <div class="d-flex gap-2">
+            <span class="badge rounded-pill text-bg-light border">舊版 {{ report.old_page_count if report else '—' }} 頁</span>
+            <span class="badge rounded-pill text-bg-primary">新版 {{ report.new_page_count if report else '—' }} 頁</span>
+        </div>
+    </div>
+
+    {% if is_processing %}
+    <div class="alert alert-secondary">這筆比對仍在處理中，完成後重新整理即可查看網頁差異。</div>
+    {% elif not report or report.status != 'SUCCESS' %}
+    <div class="alert alert-warning">目前沒有可用的網頁差異報告。原本的對應表與差異 PDF 不受影響。</div>
+    {% else %}
+    <section class="diff-summary card border-0 shadow-sm mb-4">
+        <div class="card-body d-flex flex-wrap align-items-center gap-3">
+            <div><span class="summary-label">內容差異</span><strong>{{ report.change_count }}</strong> 處</div>
+            <div><span class="summary-label">跨頁差異</span><strong>{{ report.cross_page_count }}</strong> 處</div>
+            <div><span class="summary-label">新版涉及頁面</span><strong>{{ report.changed_pages|length }}</strong> 頁</div>
+            <div><span class="summary-label">建議核對頁面</span><strong>{{ report.review_pages|default([], true)|length }}</strong> 頁</div>
+            <div class="ms-md-auto d-flex gap-2">
+                <button type="button" class="btn btn-sm btn-outline-secondary" id="previousChange">上一處</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary" id="nextChange">下一處</button>
+            </div>
+        </div>
+    </section>
+
+    <div class="alert alert-light border small mb-4">
+        每筆差異顯示前後文字供參考，深色標記為比對出的變動；文字依 PDF 擷取順序顯示，空格和表格欄位可能與原文不同。若同一處涵蓋多頁，請依頁碼核對原文。
+    </div>
+    {% if report.review_pages %}
+    <div class="alert alert-warning small mb-4">
+        建議人工核對新版 PDF 第 {{ report.review_pages|join('、') }} 頁：這些頁面的跨頁或文字擷取順序較複雜。此提醒不計入內容差異，也不會在差異 PDF 畫頁面方框。
+    </div>
+    {% endif %}
+
+    <section class="pdf-comparison mb-4" id="pdfComparison">
+        <div class="d-flex justify-content-between align-items-center mb-2"><h4 class="mb-0">新舊 PDF 對照</h4><span class="small text-muted">點選下方「查看 PDF」跳到對應頁面</span></div>
+        <p class="small text-muted">舊版橘色標記表示可能刪除或替換的文字；新版淡藍色標記表示可能新增或修改的文字。刪除的文字請查看或下載舊版差異 PDF。請以原文核對，跨頁差異可能需要手動翻頁。</p>
+        <div class="d-flex gap-2 mb-2"><a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='old', download=1) }}">下載舊版差異 PDF</a><a class="btn btn-sm btn-outline-primary" href="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='new', download=1) }}">下載新版差異 PDF</a></div>
+        <div class="pdf-comparison-grid">
+            <div><h5>舊版 PDF <small id="oldPdfPage" class="text-muted">目標頁：1</small></h5><iframe id="oldPdf" title="舊版 PDF" data-pdf-url="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='old') }}" src="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='old') }}#page=1"></iframe></div>
+            <div><h5>新版 PDF <small id="newPdfPage" class="text-muted">目標頁：1</small></h5><iframe id="newPdf" title="新版差異 PDF" data-pdf-url="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='new') }}" src="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='new') }}#page=1"></iframe></div>
+        </div>
+    </section>
+
+    <div class="d-flex flex-wrap gap-2 mb-3" id="changeFilters" role="group" aria-label="差異類型篩選">
+        <button class="btn btn-sm btn-primary active" data-kind="all">全部</button>
+        <button class="btn btn-sm btn-outline-secondary" data-kind="新增">新增</button>
+        <button class="btn btn-sm btn-outline-secondary" data-kind="刪除">刪除</button>
+        <button class="btn btn-sm btn-outline-secondary" data-kind="修改">修改</button>
+        <button class="btn btn-sm btn-outline-secondary" data-cross-page="true">只看跨頁</button>
+    </div>
+
+    <section id="changeList" class="d-grid gap-3">
+        {% for change in report.changes %}
+        <article class="change-card card shadow-sm" data-kind="{{ change.kind }}" data-cross-page="{{ 'true' if change.cross_page else 'false' }}" id="change-{{ loop.index }}">
+            <div class="card-header bg-white d-flex flex-wrap align-items-center gap-2">
+                <span class="change-number">#{{ loop.index }}</span>
+                <span class="badge change-kind change-kind-{{ change.kind }}">{{ change.kind }}</span>
+                <span class="small text-muted">頁面配對相似度：{{ change.confidence }}</span>
+                {% if change.review %}<span class="badge text-bg-warning">建議核對</span>{% endif %}
+                <span class="small ms-md-auto">
+                    舊版第 <strong>{{ change.old_page_label }}</strong> 頁
+                    <span class="mx-1">→</span>
+                    新版第 <strong>{{ change.new_page_label }}</strong> 頁
+                </span>
+                <button type="button" class="btn btn-sm btn-outline-primary show-pdf" data-old-page="{{ change.old_pages[0] if change.old_pages else 1 }}" data-new-page="{{ change.new_pages[0] if change.new_pages else 1 }}">查看 PDF</button>
+            </div>
+            <div class="card-body p-0">
+                <div class="row g-0">
+                    <div class="col-lg-6 diff-side diff-old">
+                        <div class="diff-side-title">舊版文字</div>
+                        <pre>{{ change.old_before }}{% if change.old_text %}<mark class="change-text old-change">{{ change.old_text }}</mark>{% else %}<span class="change-empty">〔此處無舊文字〕</span>{% endif %}{{ change.old_after }}</pre>
+                    </div>
+                    <div class="col-lg-6 diff-side diff-new">
+                        <div class="diff-side-title">新版文字</div>
+                        <pre>{{ change.new_before }}{% if change.new_text %}<mark class="change-text new-change">{{ change.new_text }}</mark>{% else %}<span class="change-empty">〔此處無新文字〕</span>{% endif %}{{ change.new_after }}</pre>
+                    </div>
+                </div>
+            </div>
+        </article>
+        {% else %}
+        <div class="card border-0 shadow-sm p-5 text-center text-muted">沒有偵測到內容差異。</div>
+        {% endfor %}
+    </section>
+    {% endif %}
+</main>
+{% endblock %}
+
+{% block extra_js %}
+<script src="/static/js/mapping-diff.js"></script>
+{% endblock %}

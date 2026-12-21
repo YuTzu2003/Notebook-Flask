@@ -1,11 +1,15 @@
-from flask import Blueprint, render_template, request, jsonify,session, flash, redirect, url_for, send_from_directory, current_app
+from flask import Blueprint, render_template, request, jsonify,session, flash, redirect, url_for, send_from_directory, send_file, current_app
 import os
+import io
+import tempfile
 import uuid
+import csv
 from modules.auth import login_required
 from modules.db import execute_query
 from modules.task_queue import enqueue_task
 from modules.mapping.mapping import UseMapping as process_and_match_pdfs
-from modules.mapping.pdf_diff import highlight_and_bookmark_diffs
+from modules.mapping.pdf_diff import (highlight_and_bookmark_diffs, build_diff_report, render_shared_diff_pdf,
+                                      remove_legacy_review_borders)
 import threading
 import json
 import shutil
@@ -14,6 +18,57 @@ bp_mapping = Blueprint('bp_mapping', __name__)
 VERSION_Folder = 'tasks/docVersion'
 Mapping_Folder = "tasks/docMapResult"
 Note_Folder = 'tasks/note'
+
+
+@bp_mapping.route('/mapping/diff/<record_id>/pdf/<side>')
+@login_required
+def mapping_diff_pdf(record_id, side):
+    if side not in ('old', 'new'):
+        return '找不到文件', 404
+    rows = execute_query('SELECT OldDocID, NewDocID FROM MappingRecord WHERE RecordID = ?', (record_id,))
+    if not rows:
+        return '找不到版本比對紀錄', 404
+    folder = os.path.join(current_app.root_path, Mapping_Folder, record_id)
+    new_diff = os.path.join(folder, f'{record_id}_diff.pdf')
+    if side == 'new':
+        if not os.path.isfile(new_diff):
+            return '差異 PDF 尚未產生', 404
+        with open(new_diff, 'rb') as file:
+            data = remove_legacy_review_borders(file.read())
+        return send_file(io.BytesIO(data), mimetype='application/pdf',
+                         as_attachment=request.args.get('download') == '1',
+                         download_name='新版差異比對.pdf')
+    old_path = os.path.join(current_app.root_path, VERSION_Folder, f"{rows[0]['OldDocID']}.pdf")
+    target = os.path.join(folder, f'{record_id}_template.pdf')
+    csv_path = os.path.join(folder, f'{record_id}.csv')
+    if not all(os.path.isfile(p) for p in (old_path, target, csv_path)):
+        return '缺少比對所需文件', 404
+    report_path = os.path.join(folder, f'{record_id}_diff_report.json')
+    if os.path.isfile(report_path):
+        with open(report_path, encoding='utf-8') as file:
+            report = json.load(file)
+        if report.get('schema_version', 0) >= 4 and report.get('status') == 'SUCCESS':
+            with tempfile.TemporaryDirectory() as temporary:
+                output = os.path.join(temporary, 'old.pdf')
+                render_shared_diff_pdf(old_path, report, 'old', output)
+                with open(output, 'rb') as file:
+                    data = file.read()
+            return send_file(io.BytesIO(data), mimetype='application/pdf',
+                             as_attachment=request.args.get('download') == '1',
+                             download_name='舊版差異比對.pdf')
+    mapping = {}
+    with open(csv_path, encoding='utf-8-sig', newline='') as file:
+        for row in csv.DictReader(file):
+            if row.get('Mode') in ('Global', 'Local') and row.get('New_Page') not in (None, '', 'nan'):
+                mapping[int(float(row['New_Page'])) - 1] = int(float(row['Old_Page'])) - 1
+    with tempfile.TemporaryDirectory() as temporary:
+        output = os.path.join(temporary, 'old.pdf')
+        highlight_and_bookmark_diffs(target, old_path, mapping, output, highlight_color=(1, .65, 0))
+        with open(output, 'rb') as file:
+            data = file.read()
+    return send_file(io.BytesIO(data), mimetype='application/pdf',
+                     as_attachment=request.args.get('download') == '1',
+                     download_name='舊版差異比對.pdf')
 
 
 def delete_mapping_artifacts(record_id):
@@ -98,7 +153,25 @@ def run_mapping_background(app, record_id, old_pdf_path, new_pdf_path, csv_resul
 
             # 差異比對
             diff_pdf_path = os.path.join(project_folder, f"{record_id}_diff.pdf")
-            diff_pages, _ = highlight_and_bookmark_diffs(old_pdf_path, template_pdf_path, mapping_dict, diff_pdf_path)
+            report_path = os.path.join(project_folder, f"{record_id}_diff_report.json")
+            try:
+                diff_report = build_diff_report(old_pdf_path, template_pdf_path, mapping_dict)
+                render_shared_diff_pdf(template_pdf_path, diff_report, 'new', diff_pdf_path)
+                diff_pages = diff_report['changed_pages']
+                with open(report_path, 'w', encoding='utf-8') as report_file:
+                    json.dump(diff_report, report_file, ensure_ascii=False, indent=2)
+            except Exception as report_error:
+                # A web report must not make an otherwise valid PDF mapping fail.
+                print("Web diff report error:", report_error)
+                diff_pages, _ = highlight_and_bookmark_diffs(old_pdf_path, template_pdf_path, mapping_dict, diff_pdf_path)
+                diff_report = {
+                    "status": "ERROR",
+                    "error": "無法建立網頁差異報告",
+                    "change_count": 0,
+                    "changes": [],
+                }
+                with open(report_path, 'w', encoding='utf-8') as report_file:
+                    json.dump(diff_report, report_file, ensure_ascii=False, indent=2)
             is_success = 1 if not result_df.empty else 0
 
             # 儲存JSON比對(空白頁碼、差異比對頁碼)
@@ -119,6 +192,11 @@ def run_mapping_background(app, record_id, old_pdf_path, new_pdf_path, csv_resul
                 "blank_pages": {
                     "old_blanks": old_blanks,
                     "new_blanks": new_blanks
+                },
+                "web_diff": {
+                    "status": diff_report.get("status", "ERROR"),
+                    "change_count": diff_report.get("change_count", 0),
+                    "cross_page_count": diff_report.get("cross_page_count", 0)
                 }
             }
 
@@ -268,10 +346,24 @@ def mapping_action():
     elif action == "download_diff":
         filename = f"{record_id}_diff.pdf"
         folder_path = os.path.join(current_app.root_path, Mapping_Folder, record_id)
-        if os.path.exists(os.path.join(folder_path, filename)):
+        diff_path = os.path.join(folder_path, filename)
+        if os.path.exists(diff_path):
+            with open(diff_path, "rb") as diff_file:
+                original = diff_file.read()
+            cleaned = remove_legacy_review_borders(original)
+            if cleaned is not original:
+                return send_file(io.BytesIO(cleaned), mimetype="application/pdf",
+                                 as_attachment=True, download_name="差異比對結果.pdf")
             return send_from_directory(folder_path, filename, as_attachment=True, download_name="差異比對結果.pdf")
         old_filename = f"{record_id}.pdf"
         if os.path.exists(os.path.join(folder_path, old_filename)):
+            old_path = os.path.join(folder_path, old_filename)
+            with open(old_path, "rb") as diff_file:
+                original = diff_file.read()
+            cleaned = remove_legacy_review_borders(original)
+            if cleaned is not original:
+                return send_file(io.BytesIO(cleaned), mimetype="application/pdf",
+                                 as_attachment=True, download_name="差異比對結果.pdf")
             return send_from_directory(folder_path, old_filename, as_attachment=True, download_name="差異比對結果.pdf")
         return send_from_directory(os.path.join(current_app.root_path, Mapping_Folder), filename, as_attachment=True, download_name="差異比對結果.pdf")
 
@@ -334,3 +426,76 @@ def mapping_status(record_id):
             "FinishedAt": row["FinishedAt"].isoformat() if row["FinishedAt"] else None,
         })
     return jsonify({"success": False}), 404
+
+
+@bp_mapping.route("/mapping/diff/<record_id>", methods=["GET"])
+@login_required
+def mapping_diff(record_id):
+    """Show the text-level web diff for a completed mapping record."""
+    sql = """SELECT MappingRecord.RecordID,
+                     MappingRecord.OldDocID,
+                     MappingRecord.NewDocID,
+                     DocVersion_Old.FileName AS OldFileName,
+                     DocVersion_New.FileName AS NewFileName,
+                     MappingRecord.Status
+              FROM MappingRecord
+              LEFT JOIN DocVersion AS DocVersion_Old
+                ON MappingRecord.OldDocID = DocVersion_Old.ID
+              LEFT JOIN DocVersion AS DocVersion_New
+                ON MappingRecord.NewDocID = DocVersion_New.ID
+              WHERE MappingRecord.RecordID = ?"""
+    rows = execute_query(sql, (record_id,))
+    if not rows:
+        return "找不到版本比對紀錄", 404
+
+    folder_path = os.path.join(current_app.root_path, Mapping_Folder, record_id)
+    report_path = os.path.join(folder_path, f"{record_id}_diff_report.json")
+    report = None
+    if os.path.exists(report_path):
+        try:
+            with open(report_path, 'r', encoding='utf-8') as report_file:
+                report = json.load(report_file)
+            if report.get("status") == "SUCCESS" and report.get("schema_version", 0) < 9:
+                report = None
+        except (OSError, ValueError):
+            report = {"status": "ERROR", "changes": [], "change_count": 0}
+
+    # Reports created before the web view was added do not have JSON yet.
+    # Build one lazily when the user opens the detail page, so old records do
+    # not need to be deleted and compared again.
+    if report is None and rows[0]["Status"]:
+        csv_path = os.path.join(folder_path, f"{record_id}.csv")
+        template_path = os.path.join(folder_path, f"{record_id}_template.pdf")
+        old_path = os.path.join(current_app.root_path, VERSION_Folder,
+                                f"{rows[0]['OldDocID']}.pdf")
+        new_path = os.path.join(current_app.root_path, VERSION_Folder,
+                                f"{rows[0]['NewDocID']}.pdf")
+        target_path = template_path if os.path.exists(template_path) else new_path
+        if os.path.exists(csv_path) and os.path.exists(old_path) and os.path.exists(target_path):
+            try:
+                mapping = {}
+                with open(csv_path, 'r', encoding='utf-8-sig', newline='') as csv_file:
+                    for row in csv.DictReader(csv_file):
+                        if row.get("Mode") not in {"Global", "Local"}:
+                            continue
+                        if not row.get("New_Page") or row["New_Page"] == "nan":
+                            continue
+                        mapping[int(row["Old_Page"]) - 1] = int(float(row["New_Page"])) - 1
+                report = build_diff_report(old_path, target_path, mapping)
+                diff_path = os.path.join(folder_path, f'{record_id}_diff.pdf')
+                with tempfile.TemporaryDirectory(dir=folder_path) as temporary:
+                    generated_path = os.path.join(temporary, 'diff.pdf')
+                    render_shared_diff_pdf(target_path, report, 'new', generated_path)
+                    os.replace(generated_path, diff_path)
+                with open(report_path, 'w', encoding='utf-8') as report_file:
+                    json.dump(report, report_file, ensure_ascii=False, indent=2)
+            except Exception as report_error:
+                print("Lazy web diff report error:", report_error)
+                report = {"status": "ERROR", "changes": [], "change_count": 0}
+
+    return render_template(
+        "mapping_diff.html",
+        record=rows[0],
+        report=report,
+        is_processing=report is None and not rows[0]["Status"],
+    )

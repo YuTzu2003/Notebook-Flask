@@ -1,6 +1,7 @@
 import pymupdf as fitz
 import pandas as pd
 import re
+from modules.mapping.text_content import page_text
 
 def handle_blank_pages(old_blanks, new_blanks, content_df, new_pdf_path, output_pdf):
     old_to_new = {int(r['Old_Page']): int(r['New_Page']) for _, r in content_df.iterrows()}
@@ -52,10 +53,8 @@ def get_blanks(pdf_path, header_ratio=0.1, footer_ratio=0.1):
     doc = fitz.open(pdf_path)
     blanks = []
     for i, page in enumerate(doc):
-        w, h = page.rect.width, page.rect.height
-        clip = fitz.Rect(0, h * header_ratio, w, h * (1 - footer_ratio))
-        text = re.sub(r'\s+', ' ', page.get_text("text", clip=clip)).strip()
-        if not text:
+        has_image = any(block["type"] == 1 for block in page.get_text("dict")["blocks"])
+        if not page_text(page) and not has_image:
             blanks.append(i + 1)
     doc.close()
     return blanks

@@ -48,7 +48,9 @@
                 <ul class="mb-0 ps-3">
                     <li class="mb-1 text-secondary-emphasis">比對作業會需要花費一些時間執行，請耐心等候</li>
                     <li class="mb-1 text-secondary-emphasis">由於PDF格式解析的限制，系統自動比對出的頁碼不一定 100% 準確</li>
-                    <li class="mb-1 text-secondary-emphasis">系統是嚴格比照「癌登手冊內文標註的實體頁碼」去進行段落與頁數的比對</li>
+                    <li class="mb-1 text-secondary-emphasis">系統依文字內容與頁面順序配對，並連續比對跨頁文字；結果使用 PDF 閱讀器的頁次。</li>
+                    <li class="mb-1 text-secondary-emphasis">差異 PDF 以淡藍色半透明螢光筆標記新增或修改文字；刪除或替換的舊文字可在網頁差異詳情查看。對應表中「Medium/Low」的配對請人工確認。</li>
+                    <li class="mb-1 text-secondary-emphasis">跨頁重排或文字擷取較複雜的頁面會在網頁差異詳情列為「建議核對」；此提示不代表該頁一定有修改。</li>
                 </ul>
             </div>
         </div>
@@ -226,6 +228,9 @@
 
                 <div class="modal-footer bg-light border-0 gap-2">
                     {% if row.Status %}
+                    <a href="{{ url_for('bp_mapping.mapping_diff', record_id=row.RecordID) }}" class="btn btn-primary px-3">
+                        <i class="bi bi-layout-text-sidebar-reverse me-1"></i>查看網頁差異
+                    </a>
                     <form method="POST" action="/mapping/action" class="m-0">
                         <input type="hidden" name="action" value="download_diff">
                         <input type="hidden" name="record_id" value="{{ row.RecordID }}">
