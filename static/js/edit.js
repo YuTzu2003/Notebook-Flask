@@ -24,7 +24,10 @@ let draggingObj = null;
 
 window.onload = async function() {
     const storedData = localStorage.getItem("currentPdfSession");
-    if (!storedData) { alert("請先上傳檔案"); window.location.href = "/"; return; }
+    if (!storedData) {
+        Swal.fire({ icon: 'info', title: '請先上傳檔案', confirmButtonText: '回首頁' }).then(() => { window.location.href = "/"; });
+        return;
+    }
     pdfDataInfo = JSON.parse(storedData);
     document.getElementById("fileNameDisplay").innerText = pdfDataInfo.original_name;
     updateStyle('init');
@@ -38,13 +41,26 @@ window.onload = async function() {
     initScrollToTurnPage();
 };
 
+// 畫布上目前是哪一頁的筆記；換頁途中為 null，此時不可存檔，否則舊頁面的筆記會存到新頁面。
+let shownPage = null;
+let renderTurn = 0, renderTask = null;
+
+function stopRendering() {
+    shownPage = null;
+    if (renderTask) renderTask.cancel();
+    renderTask = null;
+    return ++renderTurn;
+}
+
 async function renderPage(num) {
     if(num < 1 || num > pdfDoc.numPages) return;
     
     if(pdfDataInfo.mods && pageNum !== num) saveCurrent();
+    const turn = stopRendering();
     pageNum = num;
     
     const page = await pdfDoc.getPage(num);
+    if (turn !== renderTurn) return; // 已經又換頁了
     const dpr = window.devicePixelRatio || 1;
 
     const viewportDisplay = page.getViewport({ scale: scale });
@@ -62,7 +78,9 @@ async function renderPage(num) {
     pdfCanvas.style.width = `${viewportDisplay.width}px`;
     pdfCanvas.style.height = `${viewportDisplay.height}px`;
     
-    await page.render({ canvasContext: pdfCtx, viewport: viewportRender }).promise;
+    renderTask = page.render({ canvasContext: pdfCtx, viewport: viewportRender });
+    try { await renderTask.promise; }
+    catch (e) { if (turn !== renderTurn) return; throw e; }
 
     const textLayerDiv = document.getElementById("textLayer");
         textLayerDiv.innerHTML = ""; 
@@ -72,6 +90,7 @@ async function renderPage(num) {
         textLayerDiv.style.setProperty('--scale-factor', scale); 
 
         const textContent = await page.getTextContent();
+        if (turn !== renderTurn) return;
         pdfjsLib.renderTextLayer({
             textContent: textContent,
             container: textLayerDiv,
@@ -84,6 +103,7 @@ async function renderPage(num) {
     canvas.setZoom(scale); 
     canvas.clear(); 
     const appendDraggingObj = () => {
+        shownPage = num;
         if (draggingObj) {
             canvas.add(draggingObj);
             canvas.setActiveObject(draggingObj);
@@ -95,6 +115,7 @@ async function renderPage(num) {
     
     if (pdfDataInfo.mods && pdfDataInfo.mods[num-1]) {
         fabric.util.enlivenObjects(pdfDataInfo.mods[num-1], objs => {
+            if (turn !== renderTurn) return;
             objs.forEach(o => {
                 if(o.data_type === 'sticky') o.set({hasControls:true, editable:false});
                 if(o.data_type === 'highlight' || o.data_type === 'underline') {
@@ -518,9 +539,10 @@ function toggleBold() {
 }
 
 function saveCurrent() {
+    if (shownPage === null) return;
     const objects = canvas.getObjects().filter(o => !o.isBackground);
     if (!pdfDataInfo.mods) pdfDataInfo.mods = {};
-    const pageKey = pageNum - 1;
+    const pageKey = shownPage - 1;
 
     if (objects.length > 0) {
         pdfDataInfo.mods[pageKey] = objects.map(o => {
@@ -722,41 +744,64 @@ document.getElementById("imgInput").onchange = function(e) {
     reader.readAsDataURL(e.target.files[0]); 
 };
 
+// 頁數改變後重新載入 PDF；先換頁碼，避免把舊頁面的筆記存到新頁面。
+async function showEditedPdf(res, page) {
+    pdfDataInfo.total_pages = res.new_total_pages; pdfDataInfo.mods = res.mods;
+    localStorage.setItem("currentPdfSession", JSON.stringify(pdfDataInfo));
+    stopRendering();
+    await pdfDoc.destroy();
+    pdfDoc = await pdfjsLib.getDocument(`/get_pdf_content/${pdfDataInfo.doc_id}?v=${Date.now()}`).promise;
+    pageNum = page;
+    await renderPage(page);
+}
+
+// 後端的頁碼從 0 開始，pageNum 從 1 開始，所以要減 1。
+// 等待期間擋住畫面，避免重複按。
+function showPageWorking() {
+    Swal.fire({ title: '處理中...', text: '檔案較大時需要幾秒鐘', allowOutsideClick: false, allowEscapeKey: false, didOpen: () => Swal.showLoading() });
+}
+
 async function addBlankPage() {
-    if (!confirm(`確定要在第 ${pageNum} 頁之後插入空白頁嗎？`)) return;
-    saveCurrent(); isPageTurning = true; 
+    const page = pageNum;
+    const answer = await Swal.fire({
+        icon: 'question', title: '插入空白頁？', text: `空白頁會加在第 ${page} 頁的後面。`,
+        showCancelButton: true, confirmButtonText: '插入', cancelButtonText: '取消',
+        confirmButtonColor: '#212529', cancelButtonColor: '#6c757d'
+    });
+    if (!answer.isConfirmed) return;
+    saveCurrent(); isPageTurning = true; showPageWorking();
     try {
         const r = await fetch("/add_blank_page", {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ doc_id: pdfDataInfo.doc_id, insert_after: pageNum, all_modifications: pdfDataInfo.mods })
+            body: JSON.stringify({ doc_id: pdfDataInfo.doc_id, insert_after: page - 1, all_modifications: pdfDataInfo.mods || {} })
         });
         const res = await r.json();
-        if (res.success) {
-            pdfDataInfo.total_pages = res.new_total_pages; pdfDataInfo.mods = res.mods;
-            localStorage.setItem("currentPdfSession", JSON.stringify(pdfDataInfo));
-            renderPage(pageNum + 1);
-            alert("頁面插入成功！");
-        }
-    } catch(e) { alert("失敗"); } finally { isPageTurning = false; }
+        if (!res.success) throw new Error(res.message || "插入失敗");
+        await showEditedPdf(res, page + 1);
+        Swal.fire({ icon: 'success', title: '已插入空白頁', showConfirmButton: false, timer: 1500 });
+    } catch(e) { Swal.fire({ icon: 'error', title: '插入失敗', text: e.message, confirmButtonText: '知道了' }); } finally { isPageTurning = false; }
 }
 
 async function deleteCurrentPage() {
-    if (pdfDataInfo.total_pages <= 1) { alert("無法刪除最後一頁"); return; }
-    if (!confirm(`確定要刪除第 ${pageNum} 頁嗎？`)) return;
-    saveCurrent(); isPageTurning = true;
+    if (pdfDataInfo.total_pages <= 1) { Swal.fire({ icon: 'info', title: '無法刪除', text: '文件至少要保留一頁。', confirmButtonText: '知道了' }); return; }
+    const page = pageNum;
+    const answer = await Swal.fire({
+        icon: 'warning', title: `刪除第 ${page} 頁？`, text: '這一頁和上面的筆記都會刪除，無法復原。',
+        showCancelButton: true, confirmButtonText: '確定刪除', cancelButtonText: '取消',
+        confirmButtonColor: '#d33', cancelButtonColor: '#6c757d'
+    });
+    if (!answer.isConfirmed) return;
+    saveCurrent(); isPageTurning = true; showPageWorking();
     try {
         const r = await fetch("/delete_page", {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ doc_id: pdfDataInfo.doc_id, page_idx: pageNum, all_modifications: pdfDataInfo.mods })
+            body: JSON.stringify({ doc_id: pdfDataInfo.doc_id, page_idx: page - 1, all_modifications: pdfDataInfo.mods || {} })
         });
         const res = await r.json();
-        if (res.success) {
-            pdfDataInfo.total_pages = res.new_total_pages; pdfDataInfo.mods = res.mods;
-            localStorage.setItem("currentPdfSession", JSON.stringify(pdfDataInfo));
-            renderPage(pageNum >= pdfDataInfo.total_pages ? pdfDataInfo.total_pages - 1 : pageNum);
-            alert("頁面已刪除！");
-        }
-    } catch(e) { alert("失敗"); } finally { isPageTurning = false; }
+        if (!res.success) throw new Error(res.message || "刪除失敗");
+        await showEditedPdf(res, Math.min(page, res.new_total_pages));
+        Swal.fire({ icon: 'success', title: `已刪除第 ${page} 頁`, showConfirmButton: false, timer: 1500 });
+    } catch(e) { Swal.fire({ icon: 'error', title: '刪除失敗', text: e.message, confirmButtonText: '知道了' }); } finally { isPageTurning = false; }
 }
 
 function initSymbolPicker() {

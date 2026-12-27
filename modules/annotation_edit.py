@@ -187,37 +187,39 @@ def save():
         idx = int(p_idx_str)
         if idx >= len(doc): continue
         page = doc[idx]
+        # 筆記座標是畫面上看到的位置；頁面有轉向時要換算回 PDF 原本的座標
+        unrotate = page.derotation_matrix
         for o in objs:
             # 便籤
             if o.get("data_type") == "sticky":
                 if o.get("noteImage"):       
                     img_data = base64.b64decode(o["noteImage"].split(",", 1)[1])
-                    file_annot = page.add_file_annot(fitz.Point(o["left"], o["top"]), img_data, "anno.png")     
+                    file_annot = page.add_file_annot(fitz.Point(o["left"], o["top"]) * unrotate, img_data, "anno.png")     
                     file_annot.set_name("Tag")
                     file_annot.set_colors(stroke=(1, 0.6, 0.2))
                     file_annot.set_info(content=o.get("noteText"),  title="附件")
                     file_annot.update()
 
                 else:
-                    annot = page.add_text_annot(fitz.Point(o["left"], o["top"]), o.get("noteText", ""))
+                    annot = page.add_text_annot(fitz.Point(o["left"], o["top"]) * unrotate, o.get("noteText", ""))
                     annot.set_colors(stroke=(1.0, 0.9, 0.2))
                     annot.set_info(content=o.get("noteText", ""), title="筆記")
                     annot.update()
 
             # 文字
             elif o.get("type") in ["i-text", "text", "textbox"] and o.get("data_type") != "sticky":
-                page.insert_text((o["left"], o["top"] + float(o.get("fontSize", 20))), o.get("text", ""), fontsize=float(o.get("fontSize", 20)), fontfile=FONT_PATH, fontname="china-ss", color=parse_color(o.get("fill", "#000000")))
+                page.insert_text(fitz.Point(o["left"], o["top"] + float(o.get("fontSize", 20))) * unrotate, o.get("text", ""), rotate=page.rotation, fontsize=float(o.get("fontSize", 20)), fontfile=FONT_PATH, fontname="china-ss", color=parse_color(o.get("fill", "#000000")))
             
             # 圖片
             elif o.get("type") == "image":
                 img_data = base64.b64decode(o["src"].split(",", 1)[1])
-                page.insert_image(fitz.Rect(o["left"], o["top"], o["left"] + o["width"]*o.get("scaleX", 1), o["top"] + o["height"]*o.get("scaleY", 1)), stream=img_data)
+                page.insert_image(fitz.Rect(o["left"], o["top"], o["left"] + o["width"]*o.get("scaleX", 1), o["top"] + o["height"]*o.get("scaleY", 1)) * unrotate, stream=img_data, rotate=page.rotation)
             
             # 隨意繪圖
             elif o.get("type") == "path":
                 abs_points = o.get("abs_points", [])
                 if not abs_points: continue
-                annot = page.add_polyline_annot(abs_points)
+                annot = page.add_polyline_annot([fitz.Point(p) * unrotate for p in abs_points])
                 annot.set_colors(stroke=parse_color(o.get("stroke", "#ffff00")))
                 annot.set_opacity(0.5) 
                 annot.set_border(width=o.get("strokeWidth", 1) * o.get("scaleX", 1))
@@ -239,7 +241,7 @@ def save():
                 if rect.is_empty:
                     continue
 
-                annot = page.add_highlight_annot(rect)
+                annot = page.add_highlight_annot(rect.quad * unrotate)
                 fill_color = parse_color(o.get("fill", "#ffff00"))
                 annot.set_colors(stroke=fill_color)
                 annot.set_opacity(0.5)
@@ -250,8 +252,8 @@ def save():
                 start_x = float(o.get("left", 0))
                 end_x = start_x + float(o.get("width", 0))
                 y_pos = float(o.get("top", 0)) + (float(o.get("height", 0)) / 2)
-                p1 = fitz.Point(start_x, y_pos)
-                p2 = fitz.Point(end_x, y_pos)
+                p1 = fitz.Point(start_x, y_pos) * unrotate
+                p2 = fitz.Point(end_x, y_pos) * unrotate
                 annot = page.add_line_annot(p1, p2)
                 stroke_color = parse_color(o.get("fill", "#000000"))
                 annot.set_colors(stroke=stroke_color)
