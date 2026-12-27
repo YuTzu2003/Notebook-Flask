@@ -10,7 +10,7 @@ from modules.mapping.pdf_diff import (highlight_and_bookmark_diffs,
                                       build_diff_report, pages_needing_review,
                                       remove_legacy_review_borders, _coordinate_verifier,
                                       render_shared_diff_pdf, _moved_line_indexes)
-from modules.mapping.text_content import page_text, is_page_visually_identical, chars_found_at_positions
+from modules.mapping.text_content import normalize_symbol, page_text, is_page_visually_identical, chars_found_at_positions
 from modules.mapping.blank_pages import get_blanks
 
 
@@ -99,6 +99,229 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn('aged', change['old_before'])
         self.assertIn('years', change['new_after'])
 
+    def report_for_text(self, old_text, new_text):
+        old = self.pdf('text-old.pdf', ['placeholder'])
+        new = self.pdf('text-new.pdf', ['placeholder'])
+        def chars(text):
+            return [(c, fitz.Rect(10 + i * 10, 100, 20 + i * 10, 110))
+                    for i, c in enumerate(text)]
+        with patch('modules.mapping.text_content.page_characters',
+                   side_effect=[chars(old_text), chars(new_text)]):
+            return build_diff_report(old, new, {0: 0})
+
+    def test_punctuation_only_changes_are_ignored(self):
+        for old_text, new_text in [
+                ('陰性的人數', '陰性的人數。'), ('稱"甲"者', '稱“甲”者'),
+                ('甲，乙，丙', '甲、乙；丙'), ('手術(切除)者', '手術切除者'),
+                ('neop-lastic', 'neoplastic'), ('診療........29', '診療......29'),
+                ('年齡1,2歲', '年齡1、2歲'), ('共1–5項', '共1-5項')]:
+            with self.subTest(old=old_text, new=new_text):
+                self.assertEqual(self.report_for_text(old_text, new_text)['changes'], [])
+
+    def test_marks_inside_numbers_and_codes_are_reported(self):
+        for old_text, new_text in [
+                ('劑量1.5克', '劑量15克'), ('代碼C50.1者', '代碼C501者'),
+                ('條件≥5項', '條件>5項'), ('數值-5度', '數值5度'),
+                ('ER-者', 'ER者'), ('ER(-)者', 'ER(+)者'), ('p<.05者', 'p<05者'),
+                ('比例1:2者', '比例12者'), ('共1-5項', '共15項')]:
+            with self.subTest(old=old_text, new=new_text):
+                self.assertGreater(self.report_for_text(old_text, new_text)['change_count'], 0)
+
+    def test_page_numbers_are_reported_without_dot_leaders(self):
+        for old_text, new_text in [('膀胱癌診療........29', '膀胱癌診療......30'),
+                                   ('-29-內文', '-30-內文')]:
+            with self.subTest(old=old_text, new=new_text):
+                changes = self.report_for_text(old_text, new_text)['changes']
+                self.assertEqual([(c['old_text'], c['new_text']) for c in changes],
+                                 [('29', '30')])
+                self.assertEqual(len(changes[0]['new_marks']), 2)
+
+    def test_punctuation_is_not_highlighted_inside_a_real_change(self):
+        report = self.report_for_text('收案甲組病人', '收案乙，丙組病人')
+        self.assertEqual(report['change_count'], 1)
+        self.assertEqual(len(report['changes'][0]['new_marks']), 2)
+
+    def test_table_label_split_by_page_break_is_not_marked(self):
+        # The bracket beside the break is ignorable and must not hide the match.
+        def cells(*parts):
+            return [(c, fitz.Rect(x + i * 12, y, x + 12 + i * 12, y + 12))
+                    for text, x, y in parts for i, c in enumerate(text)]
+        body, rest = '排除息肉或廣泛切除之病人以及病歷資料不完整或於他院接受治療者(申報醫院原發部位手術方式', '(4.1.4)<30)參考文獻登記資料庫'
+        whole = [cells(('分母排除', 100, 700), (body, 160, 700), (rest, 160, 715)), []]
+        for label, expected in [('排除', []), ('新增', ['新增'])]:
+            with self.subTest(label=label):
+                split = [cells(('分母', 100, 700), (body, 160, 700)),
+                         cells((label, 100, 60), (rest, 160, 60))]
+                old = self.pdf('split-old.pdf', ['a', 'b'])
+                new = self.pdf('split-new.pdf', ['a', 'b'])
+                with patch('modules.mapping.text_content.page_characters',
+                           side_effect=whole + split):
+                    report = build_diff_report(old, new, {})
+                self.assertEqual([c['new_text'] for c in report['changes'] if c['new_text']],
+                                 expected)
+
+    def layout_pdf(self, name, pages):
+        """Write pages given as lists of (x, y, text) or ('table', y, rows)."""
+        path = self.root / name
+        with fitz.open() as doc:
+            for items in pages:
+                page = doc.new_page(width=595, height=842)
+                for x, y, text in items:
+                    if x == 'table':
+                        for number, row in enumerate(text):
+                            for column, value in enumerate(row):
+                                cell = fitz.Rect(60 + 150 * column, y + 20 * number,
+                                                 210 + 150 * column, y + 20 * number + 20)
+                                page.draw_rect(cell)
+                                page.insert_text((cell.x0 + 4, cell.y0 + 14), value, fontname='china-t')
+                    else:
+                        page.insert_text((x, y), text, fontname='china-t')
+            doc.save(path)
+        return str(path)
+
+    def layout_changes(self, old, new):
+        old, new = self.layout_pdf('old.pdf', old), self.layout_pdf('new.pdf', new)
+        report = build_diff_report(old, new, {i: i for i in range(len(fitz.open(old)))})
+        return [(c['old_text'], c['new_text']) for c in report['changes']]
+
+    @staticmethod
+    def running_pages(count, header, moved=0, edit=None, first=11):
+        """Pages of numbered lines below a header with a page number."""
+        lines = [f'內文第{chr(0x4e00 + 37 * n)}{chr(0x5e00 + 53 * n)}段說明文字' for n in range(count * 20)]
+        if edit is not None:
+            lines[edit] = '修改後的句子'
+        # Moving the page breaks puts every header beside different body text.
+        breaks = [0] + [20 * n - moved for n in range(1, count)] + [len(lines)]
+        pages = []
+        for n in range(count):
+            number = str(n + first)
+            # One text line, as in real manuals; odd and even pages are mirrored.
+            page = [(60, 50, (' ' * 30).join((header, number) if n % 2 else (number, header)))]
+            page += [(60, 100 + 30 * i, line) for i, line in enumerate(lines[breaks[n]:breaks[n + 1]])]
+            pages.append(page)
+        return pages
+
+    def test_running_header_beside_moved_page_break_is_not_marked(self):
+        old = self.running_pages(6, '第一部分編碼原則總論')
+        self.assertEqual(self.layout_changes(old, self.running_pages(6, '第一部分編碼原則總論', 2, first=14)), [])
+        # An edit beside the page break must be reported without the header.
+        for edit in (50, 57, 58, 59, 60):
+            changes = self.layout_changes(old, self.running_pages(6, '第一部分編碼原則總論', 2, edit, first=14))
+            self.assertIn('修改後的句子', ''.join(new for _, new in changes))
+            self.assertNotIn('編碼原則', str(changes))
+
+    def test_running_footer_with_text_is_not_marked(self):
+        def footers(pages):
+            return [[(x, 815 if y == 50 else y - 40, text) for x, y, text in page] for page in pages]
+        old, new, edited = (footers(self.running_pages(6, '國民健康署編印', moved, edit, first))
+                            for moved, edit, first in ((0, None, 11), (2, None, 14), (2, 58, 14)))
+        self.assertEqual(self.layout_changes(old, new), [])
+        changes = self.layout_changes(old, edited)
+        self.assertIn('修改後的句子', ''.join(new for _, new in changes))
+        self.assertNotIn('健康署', str(changes))
+
+    def test_changed_running_header_is_still_reported(self):
+        old = self.running_pages(6, '2018年版編碼手冊')
+        changes = self.layout_changes(old, self.running_pages(6, '2025年版編碼手冊', 2))
+        self.assertTrue(changes)
+        self.assertTrue(any('25' in new for _, new in changes), changes)
+
+    def test_section_number_in_page_margin_is_not_a_page_number(self):
+        def pages(numbers):
+            return [[(60, 50, f'指標{n}'), (60, 120, f'相同的內容{chr(0x4e00 + 91 * i)}'), (60, 150, '定義與說明文字')]
+                    for i, n in enumerate(numbers)]
+        self.assertTrue(self.layout_changes(pages([1, 2, 3, 4, 5]), pages([1, 2, 3, 4, 6])))
+
+    def table_pages(self, first, second, title=('編碼', '定義')):
+        return [[(60, 100, '分期編碼原則'), ('table', 730 - 20 * len(first), [title] + first)],
+                [('table', 60, [title] + second), (60, 700, '後續說明文字')]]
+
+    def test_reprinted_table_title_is_not_marked(self):
+        rows = [(f'{n}0', f'{chr(0x4e00 + 41 * n)}{chr(0x5e00 + 67 * n)}類病理組織') for n in range(1, 21)]
+        old = self.table_pages(rows[:10], rows[10:])
+        self.assertEqual(self.layout_changes(old, self.table_pages(rows[:8], rows[8:])), [])
+        # An edited row beside the page break must not include the title.
+        for edit in (8, 9, 14):
+            edited = rows[:edit] + [(rows[edit][0], '全新的說明')] + rows[edit + 1:]
+            changes = self.layout_changes(old, self.table_pages(edited[:8], edited[8:]))
+            self.assertIn('全新的說明', ''.join(new for _, new in changes))
+            self.assertNotIn('編碼', str(changes))
+
+    def test_table_code_beside_the_page_number_is_kept(self):
+        from modules.mapping.text_content import page_text
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_text((50, 740), '998')
+            page.insert_text((150, 740), 'percentage unknown')
+            page.insert_text((290, 770), '142')
+            self.assertEqual(page_text(page), '998percentageunknown')
+
+    def test_scroll_pairs_only_move_forward(self):
+        from modules.mapping.page_layout import ascending_pairs
+        self.assertEqual(ascending_pairs([]), [])
+        self.assertEqual(ascending_pairs([(1, 1), (2, 9), (3, 2), (4, 4), (5, 4)]), [(1, 1), (3, 2), (4, 4)])
+
+    def test_code_shared_by_unrelated_passages_is_still_marked(self):
+        from modules.mapping.pdf_diff import _changed_spans
+        # The passages share 0 and 988, with only a tiny edit between them.
+        old = 'SSF5欄位長度3編碼範圍000-089,988,996,999癌登欄位序號8'
+        new = ('000乳癌病患接受手術因術中SLNmappingfailure醫師於同次手術執行ALND0/5)'
+               '988乳癌病患經前導性治療後接受手術因術中SLNmappingfailure醫師於同次手術執行ALND0/')
+        self.assertEqual(_changed_spans(old, new), [(0, len(old), 0, len(new))])
+
+    def test_unchanged_words_between_changed_numbers_are_not_marked(self):
+        from modules.mapping.pdf_diff import _changed_spans
+        self.assertEqual(_changed_spans('12637單位占1034', '98521單位占7785'),
+                         [(0, 5, 0, 5), (8, 12, 8, 12)])
+
+    def test_changed_table_title_is_marked_once_not_on_every_page(self):
+        rows = [(f'{n}0', f'{chr(0x4e00 + 41 * n)}{chr(0x5e00 + 67 * n)}類病理組織') for n in range(1, 21)]
+        old = self.table_pages(rows[:10], rows[10:])
+        new = self.table_pages(rows[:8], rows[8:], ('編碼', '定義', '備註'))
+        changes = self.layout_changes(old, new)
+        self.assertEqual(sum(text.count('備註') for _, text in changes), 1, changes)
+
+    def test_repeated_data_row_below_reprinted_title_is_reported(self):
+        rows = [(f'{n}0', f'{chr(0x4e00 + 41 * n)}{chr(0x5e00 + 67 * n)}類病理組織') for n in range(1, 21)]
+        old = self.table_pages(rows[:10], rows[10:])
+        # The last row is printed again under the reprinted title.
+        changes = self.layout_changes(old, self.table_pages(rows[:10], [rows[9]] + rows[10:]))
+        self.assertTrue(changes)
+
+    def name_list(self, right, left=None):
+        left = left or [(f'{chr(0x738b + 31 * n)}文{chr(0x5e00 + 61 * n)}', f'{chr(0x4e00 + 83 * n)}山醫院') for n in range(12)]
+        page = [(60, 60, '修訂小組名單')]
+        for x, half in ((78, left), (318, right)):
+            for n, (name, place) in enumerate(half):
+                page += [(x, 100 + 22 * n, name), (x + 50, 100 + 22 * n, place)]
+        # Emit row by row, as word processors do.
+        return [sorted(page, key=lambda item: (item[1], item[0]))]
+
+    def test_name_added_to_folded_list_marks_only_that_name(self):
+        right = [(f'{chr(0x9673 + 17 * n)}小{chr(0x6100 + 59 * n)}', f'{chr(0x5317 + 71 * n)}區醫院') for n in range(11)]
+        old = self.name_list(right)
+        changes = self.layout_changes(old, self.name_list(right[:3] + [('林新增', '花蓮醫院')] + right[3:]))
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0][0], '')
+        self.assertLessEqual(len(changes[0][1]), 8)
+        # Two people exchanging hospitals is a real change.
+        swapped = right.copy()
+        swapped[2], swapped[7] = (right[2][0], right[7][1]), (right[7][0], right[2][1])
+        self.assertTrue(self.layout_changes(old, self.name_list(swapped)))
+
+    def test_short_last_line_moves_with_its_sentence(self):
+        def pages(moved, end='報。'):
+            sentence = [(60, 0, '例外若個案之病理檢查報告非惡性則此個案須申'), (60, 20, end)]
+            first = [(60, 100 + 30 * n, f'前段{chr(0x4e00 + 77 * n)}{chr(0x5e00 + 43 * n)}說明文字內容') for n in range(20)]
+            second = [(60, 200 + 30 * n, f'後段{chr(0x4f00 + 77 * n)}{chr(0x5f00 + 43 * n)}說明文字內容') for n in range(18)]
+            top = 720 if moved else 100
+            placed = [(x, y + top, text) for x, y, text in sentence]
+            header = [(60, 50, '附錄甲')], [(60, 50, '附錄乙')]
+            return [header[0] + first + (placed if moved else []), header[1] + ([] if moved else placed) + second]
+        old = pages(False)
+        self.assertFalse(any('報' in a + b for a, b in self.layout_changes(old, pages(True))))
+        self.assertTrue(any('告' in b for _, b in self.layout_changes(old, pages(True, '告。'))))
+
     def test_repeated_number_and_stage_are_not_discarded(self):
         for old_text, new_text in [('Dose 3 cases', 'Dose 33 cases'),
                                    ('Stage II', 'Stage III')]:
@@ -156,6 +379,53 @@ class ComparisonTests(unittest.TestCase):
                     {'font': 'OtherFont', 'chars': [{'c': '\uf09f', 'bbox': (30, 100, 40, 112)}]},
                 ]}]}]}
         self.assertEqual(page_text(TaggedPage()), '•\uf09f')
+
+    def test_symbol_fonts_match_however_the_export_names_them(self):
+        bullets = [('Wingdings-Regular', '\uf09f'), ('Wingdings', '\uf09f'),
+                   ('ABCDEF+Wingdings', '\uf09f'), ('Wingdings-Regular', '\u26ab'),
+                   ('Wingdings', '\uf06c'), ('Symbol', '\uf0b7'), ('SymbolMT', '\uf0b7')]
+        for font, char in bullets:
+            with self.subTest(font=font, char=ascii(char)):
+                self.assertEqual(normalize_symbol(font, char), '•')
+        for fonts, code, expected in [
+                (('Wingdings2', 'Wingdings 2'), '\uf0a3', '£'),
+                (('Wingdings', 'Wingdings-Regular'), '\uf0fe', 'þ'),
+                (('Symbol', 'SymbolMT'), '\uf0a3', '≤'),
+                (('Symbol', 'SymbolMT'), '\uf0b3', '≥')]:
+            for font in fonts:
+                with self.subTest(font=font, expected=expected):
+                    self.assertEqual(normalize_symbol(font, code), expected)
+
+    def test_unknown_symbols_are_kept(self):
+        for font, char in [('OtherFont', '\uf09f'), ('Wingdings', '\uf0a8'),
+                           ('Wingdings 3', '\uf06e'), ('SymbolMT', 'α'),
+                           ('Arial', 'l'), ('SymbolSetText', '\uf0b7')]:
+            with self.subTest(font=font, char=ascii(char)):
+                self.assertEqual(normalize_symbol(font, char), char)
+
+    def test_checkbox_change_is_reported_but_bullet_font_change_is_not(self):
+        def report(old_chars, new_chars):
+            def page(values):
+                spans = [{'font': font, 'chars': [
+                    {'c': char, 'bbox': (10 + i * 12, 100, 21 + i * 12, 112)}]}
+                    for i, (font, char) in enumerate(values)]
+                raw = {'blocks': [{'lines': [{'bbox': (10, 100, 400, 112), 'spans': spans}]}]}
+                class Page:
+                    rect = fitz.Rect(0, 0, 500, 800)
+                    def get_text(self, mode):
+                        return raw
+                from modules.mapping.text_content import page_characters
+                return page_characters(Page())
+            old = self.pdf('symbol-old.pdf', ['a'])
+            new = self.pdf('symbol-new.pdf', ['a'])
+            sides = [page(old_chars), page(new_chars)]
+            with patch('modules.mapping.text_content.page_characters', side_effect=sides):
+                return build_diff_report(old, new, {0: 0})
+        text = [('Arial', c) for c in '品質監測指標項目']
+        self.assertEqual(report([('Wingdings-Regular', '\uf09f')] + text,
+                                [('Symbol', '\uf0b7')] + text)['changes'], [])
+        self.assertEqual(report([('Wingdings-Regular', '\uf0fe')] + text,
+                                [('Wingdings 2', '\uf0a3')] + text)['change_count'], 1)
 
     def test_out_of_order_identical_header_is_recognized_by_position(self):
         def make_page(value, header_y=80):

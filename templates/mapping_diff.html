@@ -16,10 +16,6 @@
                 {{ record.OldFileName }} <span class="mx-2">→</span> {{ record.NewFileName }}
             </div>
         </div>
-        <div class="d-flex gap-2">
-            <span class="badge rounded-pill text-bg-light border">舊版 {{ report.old_page_count if report else '—' }} 頁</span>
-            <span class="badge rounded-pill text-bg-primary">新版 {{ report.new_page_count if report else '—' }} 頁</span>
-        </div>
     </div>
 
     {% if is_processing %}
@@ -30,9 +26,13 @@
     <section class="diff-summary card border-0 shadow-sm mb-4">
         <div class="card-body d-flex flex-wrap align-items-center gap-3">
             <div><span class="summary-label">內容差異</span><strong>{{ report.change_count }}</strong> 處</div>
-            <div><span class="summary-label">跨頁差異</span><strong>{{ report.cross_page_count }}</strong> 處</div>
-            <div><span class="summary-label">新版涉及頁面</span><strong>{{ report.changed_pages|length }}</strong> 頁</div>
-            <div><span class="summary-label">建議核對頁面</span><strong>{{ report.review_pages|default([], true)|length }}</strong> 頁</div>
+            <div><span class="summary-label">新版涉及</span><strong>{{ report.changed_pages|length }}</strong> 頁</div>
+            {% if report.review_pages %}
+            <details class="review-pages">
+                <summary><span class="summary-label">建議人工核對</span><strong>{{ report.review_pages|length }}</strong> 頁</summary>
+                <div class="small text-muted mt-1">新版第 {{ report.review_pages|join('、') }} 頁，排版較複雜</div>
+            </details>
+            {% endif %}
             <div class="ms-md-auto d-flex gap-2">
                 <button type="button" class="btn btn-sm btn-outline-secondary" id="previousChange">上一處</button>
                 <button type="button" class="btn btn-sm btn-outline-secondary" id="nextChange">下一處</button>
@@ -40,23 +40,42 @@
         </div>
     </section>
 
-    <div class="alert alert-light border small mb-4">
-        每筆差異顯示前後文字供參考，深色標記為比對出的變動；文字依 PDF 擷取順序顯示，空格和表格欄位可能與原文不同。若同一處涵蓋多頁，請依頁碼核對原文。
-    </div>
-    {% if report.review_pages %}
-    <div class="alert alert-warning small mb-4">
-        建議人工核對新版 PDF 第 {{ report.review_pages|join('、') }} 頁：這些頁面的跨頁或文字擷取順序較複雜。此提醒不計入內容差異，也不會在差異 PDF 畫頁面方框。
-    </div>
-    {% endif %}
-
     <section class="pdf-comparison mb-4" id="pdfComparison">
-        <div class="d-flex justify-content-between align-items-center mb-2"><h4 class="mb-0">新舊 PDF 對照</h4><span class="small text-muted">點選下方「查看 PDF」跳到對應頁面</span></div>
-        <p class="small text-muted">舊版橘色標記表示可能刪除或替換的文字；新版淡藍色標記表示可能新增或修改的文字。刪除的文字請查看或下載舊版差異 PDF。請以原文核對，跨頁差異可能需要手動翻頁。</p>
-        <div class="d-flex gap-2 mb-2"><a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='old', download=1) }}">下載舊版差異 PDF</a><a class="btn btn-sm btn-outline-primary" href="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='new', download=1) }}">下載新版差異 PDF</a></div>
-        <div class="pdf-comparison-grid">
-            <div><h5>舊版 PDF <small id="oldPdfPage" class="text-muted">目標頁：1</small></h5><iframe id="oldPdf" title="舊版 PDF" data-pdf-url="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='old') }}" src="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='old') }}#page=1"></iframe></div>
-            <div><h5>新版 PDF <small id="newPdfPage" class="text-muted">目標頁：1</small></h5><iframe id="newPdf" title="新版差異 PDF" data-pdf-url="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='new') }}" src="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='new') }}#page=1"></iframe></div>
+        <div class="d-flex flex-wrap align-items-center gap-3 mb-2">
+            <span class="small"><span class="legend legend-old"></span>刪除或被改掉</span>
+            <span class="small"><span class="legend legend-new"></span>新增或改成</span>
+            <span class="small text-muted">標記僅供參考，請以原文為準</span>
+            <div class="ms-md-auto d-flex align-items-center gap-3">
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" role="switch" id="syncScroll" checked>
+                    <label class="form-check-label small" for="syncScroll">同步捲動</label>
+                </div>
+                <div class="btn-group btn-group-sm" role="group" aria-label="縮放">
+                    <button type="button" class="btn btn-outline-secondary" id="zoomOut" aria-label="縮小">−</button>
+                    <span class="btn btn-outline-secondary disabled" id="zoomLevel">100%</span>
+                    <button type="button" class="btn btn-outline-secondary" id="zoomIn" aria-label="放大">+</button>
+                </div>
+            </div>
         </div>
+        <div class="pdf-comparison-grid">
+            <div>
+                <div class="pdf-pane-title">
+                    <h5 class="mb-0">舊版</h5>
+                    <label class="small text-muted">第 <input type="number" id="oldPdfPage" min="1" max="{{ report.old_page_count }}" value="1" aria-label="舊版頁碼"> / {{ report.old_page_count }} 頁</label>
+                    <a class="small ms-auto" href="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='old', download=1) }}"><i class="bi bi-download me-1"></i>下載</a>
+                </div>
+                <div class="pdf-pane" id="oldPdf" tabindex="0" role="region" aria-label="舊版 PDF" data-pdf-url="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='old') }}"><div class="pdf-message">PDF 載入中…（第一次開啟會比較久）</div></div>
+            </div>
+            <div>
+                <div class="pdf-pane-title">
+                    <h5 class="mb-0">新版</h5>
+                    <label class="small text-muted">第 <input type="number" id="newPdfPage" min="1" max="{{ report.new_page_count }}" value="1" aria-label="新版頁碼"> / {{ report.new_page_count }} 頁</label>
+                    <a class="small ms-auto" href="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='new', download=1) }}"><i class="bi bi-download me-1"></i>下載</a>
+                </div>
+                <div class="pdf-pane" id="newPdf" tabindex="0" role="region" aria-label="新版 PDF" data-pdf-url="{{ url_for('bp_mapping.mapping_diff_pdf', record_id=record.RecordID, side='new') }}"><div class="pdf-message">PDF 載入中…（第一次開啟會比較久）</div></div>
+            </div>
+        </div>
+        <script type="application/json" id="pagePairs">{{ page_pairs|tojson }}</script>
     </section>
 
     <div class="d-flex flex-wrap gap-2 mb-3" id="changeFilters" role="group" aria-label="差異類型篩選">
@@ -104,5 +123,7 @@
 {% endblock %}
 
 {% block extra_js %}
+<script src="/static/vendor/pdfjs/pdf.min.js"></script>
+<script src="/static/js/pdf-compare.js"></script>
 <script src="/static/js/mapping-diff.js"></script>
 {% endblock %}

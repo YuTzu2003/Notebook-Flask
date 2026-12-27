@@ -4,26 +4,10 @@
     let crossPageOnly = false;
     let currentIndex = -1;
 
-    let navigationSequence = 0;
     function showPdf(card) {
         const button = card.querySelector('.show-pdf');
         if (!button) return;
-        navigationSequence += 1;
-        [['oldPdf', button.dataset.oldPage], ['newPdf', button.dataset.newPage]].forEach(([id, page]) => {
-            const frame = document.getElementById(id);
-            if (!frame) return;
-            const number = Number.parseInt(page, 10);
-            if (!Number.isInteger(number) || number < 1) return;
-            // A fragment-only iframe navigation is ignored by some built-in
-            // PDF viewers. Change the URL as well to reload at the target page.
-            const url = new URL(frame.dataset.pdfUrl, window.location.href);
-            url.searchParams.set('view_page', number);
-            url.searchParams.set('navigation', navigationSequence);
-            url.hash = 'page=' + number;
-            frame.src = url.toString();
-            const label = document.getElementById(id + 'Page');
-            if (label) label.textContent = '目標頁：' + number;
-        });
+        window.pdfCompare?.goTo(Number(button.dataset.oldPage), Number(button.dataset.newPage));
         document.getElementById('pdfComparison')?.scrollIntoView({behavior: 'smooth', block: 'start'});
     }
     document.querySelectorAll('.show-pdf').forEach(button => button.addEventListener('click', () => showPdf(button.closest('.change-card'))));

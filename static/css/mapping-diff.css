@@ -5,7 +5,20 @@
 
 .pdf-comparison { scroll-margin-top: 90px; }
 .pdf-comparison-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
-.pdf-comparison-grid iframe { width: 100%; height: 72vh; border: 1px solid #ced4da; border-radius: .4rem; }
+.pdf-comparison-grid > div { min-width: 0; }
+.pdf-pane-title { display: flex; align-items: center; gap: .75rem; margin-bottom: .4rem; }
+.pdf-pane-title input { width: 4.2rem; padding: 0 .3rem; border: 1px solid #ced4da; border-radius: .25rem; text-align: right; }
+.pdf-pane { position: relative; height: 78vh; overflow: auto; overscroll-behavior: contain; padding: 10px; background: #e5e7eb; border: 1px solid #ced4da; border-radius: .4rem; }
+.pdf-page { position: relative; margin: 0 auto 10px; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
+.pdf-page canvas { display: block; width: 100%; height: 100%; }
+.pdf-text { position: absolute; inset: 0; overflow: hidden; line-height: 1; opacity: .25; }
+.pdf-text span, .pdf-text br { position: absolute; color: transparent; white-space: pre; cursor: text; transform-origin: 0 0; }
+.pdf-text ::selection { background: #0d6efd; }
+.pdf-message { padding: 3rem 1rem; text-align: center; color: #6c757d; }
+.legend { display: inline-block; width: .9rem; height: .9rem; margin-right: .35rem; border-radius: .2rem; vertical-align: -.1rem; }
+.legend-old { background: #ffcf83; }
+.legend-new { background: #9edaf4; }
+.review-pages summary { cursor: pointer; }
 @media (max-width: 768px) { .pdf-comparison-grid { grid-template-columns: 1fr; } }
 
 .mapping-diff-page .summary-label {

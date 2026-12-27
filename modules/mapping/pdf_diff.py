@@ -1,12 +1,63 @@
 import pymupdf as fitz
 import re
+from bisect import bisect_left
 import unicodedata
 from rapidfuzz.distance import Levenshtein
 from typing import List, Dict, Tuple
 
-# Common CJK / Latin punctuation marks and bullet symbols that PDF extractors
-# may reorder or duplicate between versions without any visible content change.
+# Bullet symbols that PDF extractors may reorder or duplicate between versions
+# without any visible content change.
 _PUNCT_BULLET = frozenset("•●○■□◆◇▲△▽▼☆★※►◎\u3000")
+# Punctuation is not reported as a difference: reviewers care about words and
+# numbers. Comparison and math signs (< > = + ≥ ≤ ± %) are deliberately absent.
+_PUNCTUATION = frozenset("，。、；：？！「」『』（）《》〈〉【】〔〕…‧·・,.;:?!()[]{}\"'“”‘’")
+_DASHES = frozenset("-‐‑‒–—―−")
+# Variants of one mark compare as equal where the mark itself is meaningful.
+_SAME_MARK = {**{dash: "-" for dash in _DASHES},
+              "、": ",", "‧": ".", "·": ".", "・": ".",
+              "“": '"', "”": '"', "‘": "'", "’": "'"}
+
+
+def _is_ignorable(text: str, index: int) -> bool:
+    """Whether text[index] is punctuation or a bullet with no value of its own.
+
+    Marks belonging to a number or code stay comparable, so 1.5 / 15,
+    C50.1 / C501 and ER- / ER are still reported.
+    """
+    char = text[index]
+    if char in _PUNCT_BULLET:
+        return True
+    before = text[index - 1] if index else ""
+    after = text[index + 1] if index + 1 < len(text) else ""
+    if char in _DASHES:
+        # Only a word hyphen, a dash between CJK words or a dash rule is
+        # decoration. Elsewhere it can be a minus, a range or "negative".
+        def plain(value):
+            return (value in _DASHES or value in _PUNCTUATION and value not in "()"
+                    or "\u4e00" <= value <= "\u9fff"
+                    or value.isascii() and value.islower())
+        return bool(before and after) and plain(before) and plain(after)
+    if char not in _PUNCTUATION:
+        return False
+    left_digit = before.isascii() and before.isdigit()
+    right_digit = after.isascii() and after.isdigit()
+    if left_digit and right_digit:
+        return False
+    if char in ".,:":
+        left_code = before.isascii() and before.isalnum()
+        right_code = after.isascii() and after.isalnum()
+        if (left_digit and right_code) or (right_digit and left_code):
+            return False
+        # A leading decimal point such as p<.05
+        if char == "." and right_digit and before and before in "<>=≤≥":
+            return False
+    return True
+
+
+def _comparable_text(text: str) -> Tuple[str, List[int]]:
+    """Return text without ignorable marks, and each character's position."""
+    positions = [index for index in range(len(text)) if not _is_ignorable(text, index)]
+    return "".join(_SAME_MARK.get(text[index], text[index]) for index in positions), positions
 
 
 def extract_words(page: fitz.Page) -> List[Dict]:
@@ -152,6 +203,15 @@ def _moved_line_indexes(old_chars, new_chars, mapping):
                 if len(text) >= 4:
                     found.setdefault(text, []).append((page, current))
         return found
+    def short_tail(chars, last):
+        # The line after a moved line, if it is too short to pair by itself.
+        tail = []
+        for index in range(last + 1, len(chars)):
+            if tail and abs(chars[index][1].y0 - chars[tail[0]][1].y0) > 3:
+                break
+            tail.append(index)
+        return tail if len(tail) < 4 else []
+
     left, right = lines(old_chars), lines(new_chars)
     old_skip, new_skip = set(), set()
     for text, old_occurrences in left.items():
@@ -177,9 +237,45 @@ def _moved_line_indexes(old_chars, new_chars, mapping):
                     or not any(r.y0 > new_line[0][1].y0 + 50 for _, r in new_prior)
                     or not is_page_visually_identical(old_line, new_line)):
                 continue
+        # A sentence can end in a line of one or two characters. It moved with
+        # the line above when both versions continue with the same characters.
+        old_tail = short_tail(old_chars[old_page], old_indexes[-1])
+        new_tail = short_tail(new_chars[new_page], new_indexes[-1])
+        if ([old_chars[old_page][i][0] for i in old_tail]
+                == [new_chars[new_page][i][0] for i in new_tail]):
+            old_indexes, new_indexes = old_indexes + old_tail, new_indexes + new_tail
         old_skip.update((old_page, i) for i in old_indexes)
         new_skip.update((new_page, i) for i in new_indexes)
     return old_skip, new_skip
+
+
+def _changed_spans(left: str, right: str) -> List[Tuple[int, int, int, int]]:
+    """Return changed spans, without gaps where unrelated text happens to match.
+
+    Two different passages often share a few characters, such as a code that
+    occurs in both. When all matches between two changes are together much
+    shorter than either change, they are such coincidences, so they belong to
+    the change and must be marked too.
+    """
+    spans = []
+    size = lambda span: max(span[1] - span[0], span[3] - span[2])
+    for tag, i, j, k, end in Levenshtein.opcodes(left, right):
+        if tag == 'equal':
+            continue
+        current, matched, index = (i, j, k, end), 0, len(spans) - 1
+        while index >= 0:
+            following = spans[index + 1][0] if index + 1 < len(spans) else current[0]
+            matched += following - spans[index][1]
+            if matched * 4 > size(current):
+                break
+            if matched * 4 <= size(spans[index]):
+                # The longer change may reach further back, so start again.
+                current = (spans[index][0], current[1], spans[index][2], current[3])
+                del spans[index:]
+                matched = 0
+            index -= 1
+        spans.append(current)
+    return spans
 
 
 def build_diff_report(base_pdf_path: str, target_pdf_path: str,
@@ -191,6 +287,7 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
     This lets the web view describe a change such as old pages 47-48 to new
     pages 48-49 instead of assuming that page numbers stay aligned.
     """
+    from modules.mapping.page_layout import comparable_pages, table_header_skips
     from modules.mapping.text_content import page_characters, is_page_visually_identical
     from rapidfuzz.fuzz import ratio
 
@@ -203,11 +300,6 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
         return ("".join(char for char, _, _ in entries),
                 [page + 1 for _, page, _ in entries], entries)
 
-    def normalize_and_map(text):
-        positions = [index for index, char in enumerate(text)
-                     if char not in _PUNCT_BULLET]
-        return "".join(text[index] for index in positions), positions
-
     def original_span(index_map, start, end, text_length):
         # Empty spans use a boundary; nonempty spans include only the mapped
         # characters and any original punctuation between them.
@@ -216,13 +308,15 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
             return boundary, boundary
         return boundary, index_map[end - 1] + 1
 
-    def change_marks(old_value, new_value, old_entries, new_entries):
-        left, left_map = normalize_and_map(old_value)
-        right, right_map = normalize_and_map(new_value)
+    def comparable_slice(text, index_map, start, end):
+        # Slice the segment-level result so marks at the edge of a change are
+        # still judged by their real neighbours.
+        first, last = bisect_left(index_map, start), bisect_left(index_map, end)
+        return text[first:last], index_map[first:last]
+
+    def change_marks(left, left_map, right, right_map, old_entries, new_entries):
         old_marks, new_marks = [], []
-        for tag, i, j, k, end in Levenshtein.opcodes(left, right):
-            if tag == 'equal':
-                continue
+        for i, j, k, end in _changed_spans(left, right):
             for target, entries, indexes, start, stop in (
                     (old_marks, old_entries, left_map, i, j),
                     (new_marks, new_entries, right_map, k, end)):
@@ -243,6 +337,7 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
     with fitz.open(base_pdf_path) as old, fitz.open(target_pdf_path) as new:
         old_chars = [page_characters(page) for page in old]
         new_chars = [page_characters(page) for page in new]
+        old_chars, new_chars = comparable_pages(old, new, old_chars, new_chars, mapping)
         old_texts = ["".join(char for char, _ in chars) for chars in old_chars]
         new_texts = ["".join(char for char, _ in chars) for chars in new_chars]
         full_old_text, full_new_text = ''.join(old_texts), ''.join(new_texts)
@@ -266,6 +361,11 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
             if ratio(old_texts[old_page], new_texts[new_page]) >= 85:
                 anchors.append((old_page, new_page))
         anchors.append((len(old), len(new)))
+        for skip, header_skip in zip((old_skip, new_skip), table_header_skips(
+                old, new, old_chars, new_chars,
+                [(old_start, old_end, new_start, new_end)
+                 for (old_start, new_start), (old_end, new_end) in zip(anchors, anchors[1:])])):
+            skip.update(header_skip)
 
         changes = []
         for (old_start, new_start), (old_end, new_end) in zip(anchors, anchors[1:]):
@@ -275,8 +375,8 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
                 continue
             old_segment, old_page_for_char, old_entries = flatten(old_chars, old_start, old_end, old_skip)
             new_segment, new_page_for_char, new_entries = flatten(new_chars, new_start, new_end, new_skip)
-            norm_old, old_index = normalize_and_map(old_segment)
-            norm_new, new_index = normalize_and_map(new_segment)
+            norm_old, old_index = _comparable_text(old_segment)
+            norm_new, new_index = _comparable_text(new_segment)
             raw_opcodes = [opcode for opcode in Levenshtein.opcodes(
                 norm_old, norm_new) if opcode[0] != "equal"]
             grouped_opcodes = []
@@ -284,8 +384,12 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
                 tag, old_i, old_j, new_i, new_j = opcode
                 if grouped_opcodes:
                     _, previous_old_i, previous_old_j, previous_new_i, previous_new_j = grouped_opcodes[-1]
-                    old_gap = old_i - previous_old_j
-                    new_gap = new_i - previous_new_j
+                    # Measure in the original text so skipped marks (such as
+                    # contents-page dot leaders) still separate their lines.
+                    old_gap = (original_span(old_index, old_i, old_i, len(old_segment))[0]
+                               - original_span(old_index, previous_old_j, previous_old_j, len(old_segment))[0])
+                    new_gap = (original_span(new_index, new_i, new_i, len(new_segment))[0]
+                               - original_span(new_index, previous_new_j, previous_new_j, len(new_segment))[0])
                     # PDF text extraction can split one visible edit into
                     # several tiny operations. Keep nearby operations as one
                     # reviewable block, while leaving distant edits separate.
@@ -327,21 +431,24 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
                 if tag == "insert" and 0 < new_i < len(new_segment):
                     fragment = new_value
                     preceding = new_segment[max(0, new_i - 200):new_i]
-                    following = new_segment[new_j:new_j + 8]
+                    # Compare without ignorable marks: a bracket beside the
+                    # page break must not shift the two sides by one.
+                    after_new = bisect_left(new_index, new_j)
+                    after_old = bisect_left(old_index, old_i)
+                    following = norm_new[after_new:after_new + 8]
                     at_page_start = new_page_for_char[new_i - 1] != new_page_for_char[new_i]
                     same_page = new_j > new_i and new_page_for_char[new_i] == new_page_for_char[new_j - 1]
                     if (at_page_start and same_page and 1 < len(fragment) <= 12
                             and fragment in preceding
                             and len(following) >= 6
-                            and old_segment[old_i:old_i + len(following)] == following):
+                            and norm_old[after_old:after_old + len(following)] == following):
                         continue
 
-                # 4) Punctuation / bullet noise: differences that consist only
-                #    of punctuation marks and bullet symbols are extraction
-                #    artifacts, not real content changes.
-                stripped_old = "".join(c for c in old_value if c not in _PUNCT_BULLET and not c.isspace())
-                stripped_new = "".join(c for c in new_value if c not in _PUNCT_BULLET and not c.isspace())
-                if stripped_old == stripped_new:
+                # 4) Punctuation / bullet noise: only words, numbers and
+                #    meaningful symbols count as content changes.
+                left, left_map = comparable_slice(norm_old, old_index, old_i, old_j)
+                right, right_map = comparable_slice(norm_new, new_index, new_i, new_j)
+                if left == right:
                     continue
 
                 # Table labels can be emitted twice before a cell in one PDF,
@@ -357,12 +464,6 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
                             and full_new_text.count(old_value) >= full_old_text.count(old_value)
                             and full_old_text.count(contextual) > 0):
                         continue
-
-                # 5) Single-character insert/delete of a bullet or symbol is
-                #    almost always an extraction artifact.
-                if ((tag == "insert" and new_j - new_i == 1 and new_value in _PUNCT_BULLET)
-                    or (tag == "delete" and old_j - old_i == 1 and old_value in _PUNCT_BULLET)):
-                    continue
 
                 if matches_coordinates(old_entries[old_i:old_j], new_entries[new_i:new_j]):
                     continue
@@ -397,7 +498,7 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
                 confidence = ("High" if confidence_value >= .9 else
                               "Medium" if confidence_value >= .75 else "Low")
                 old_marks, new_marks = change_marks(
-                    old_value, new_value, old_entries[old_i:old_j], new_entries[new_i:new_j])
+                    left, left_map, right, right_map, old_entries, new_entries)
                 changes.append({
                     "kind": kind,
                     "old_pages": sorted(set(old_pages)),
@@ -423,7 +524,7 @@ def build_diff_report(base_pdf_path: str, target_pdf_path: str,
             change["review"] = bool(review_page_set.intersection(change["new_pages"]))
         return {
             "status": "SUCCESS",
-            "schema_version": 9,
+            "schema_version": 15,
             "old_page_count": len(old),
             "new_page_count": len(new),
             "change_count": len(changes),
@@ -503,11 +604,13 @@ def highlight_and_bookmark_diffs(base_pdf_path: str, target_pdf_path: str,
     Stable page anchors bound alignment cost and prevent unrelated chapters
     from being compared. Deleted text remains visible in PDF comment notes.
     """
+    from modules.mapping.page_layout import comparable_pages
     from modules.mapping.text_content import page_characters
     from rapidfuzz.fuzz import ratio
     with fitz.open(base_pdf_path) as old, fitz.open(target_pdf_path) as new:
         old_chars = [page_characters(p) for p in old]
         new_chars = [page_characters(p) for p in new]
+        old_chars, new_chars = comparable_pages(old, new, old_chars, new_chars, mapping)
         old_text = ["".join(c for c, _ in chars) for chars in old_chars]
         new_text = ["".join(c for c, _ in chars) for chars in new_chars]
         matches_coordinates = _coordinate_verifier(old_chars, new_chars, mapping)
@@ -529,6 +632,9 @@ def highlight_and_bookmark_diffs(base_pdf_path: str, target_pdf_path: str,
             left = "".join(c for c, _, _ in old_entries)
             entries = [(c, p, r) for p in range(na, nb) for c, r in new_chars[p]]
             right = "".join(c for c, _, _ in entries)
+            norm_left, left_map = _comparable_text(left)
+            norm_right, right_map = _comparable_text(right)
+            comparable_right = set(right_map)
             changes = []
             for tag, i, i2, j, j2 in Levenshtein.opcodes(left, right):
                 if tag == "equal":
@@ -539,6 +645,9 @@ def highlight_and_bookmark_diffs(base_pdf_path: str, target_pdf_path: str,
                 else:
                     changes.append((tag, i, i2, j, j2))
             for tag, i, i2, j, j2 in changes:
+                if (norm_left[bisect_left(left_map, i):bisect_left(left_map, i2)]
+                        == norm_right[bisect_left(right_map, j):bisect_left(right_map, j2)]):
+                    continue
                 # A table row can continue on the next page with its short
                 # label repeated before the remaining text. Suppress only a
                 # page-initial insertion when the same label appears near the
@@ -574,9 +683,11 @@ def highlight_and_bookmark_diffs(base_pdf_path: str, target_pdf_path: str,
                     continue
                 if matches_coordinates(old_entries[i:i2], entries[j:j2]):
                     continue
-                for _, p, rect in entries[j:j2]:
-                    rects.setdefault(p, []).append(rect)
-                    changed.add(p)
+                for position in range(j, j2):
+                    if position in comparable_right:
+                        _, p, rect = entries[position]
+                        rects.setdefault(p, []).append(rect)
+                        changed.add(p)
                 if tag == "replace":
                     for _, p, region in entries[j:j2]:
                         old_phrases.setdefault(p, []).append((region, left[i:i2]))

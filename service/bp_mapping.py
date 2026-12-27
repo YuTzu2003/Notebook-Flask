@@ -8,6 +8,7 @@ from modules.auth import login_required
 from modules.db import execute_query
 from modules.task_queue import enqueue_task
 from modules.mapping.mapping import UseMapping as process_and_match_pdfs
+from modules.mapping.page_layout import ascending_pairs
 from modules.mapping.pdf_diff import (highlight_and_bookmark_diffs, build_diff_report, render_shared_diff_pdf,
                                       remove_legacy_review_borders)
 import threading
@@ -48,11 +49,16 @@ def mapping_diff_pdf(record_id, side):
         with open(report_path, encoding='utf-8') as file:
             report = json.load(file)
         if report.get('schema_version', 0) >= 4 and report.get('status') == 'SUCCESS':
-            with tempfile.TemporaryDirectory() as temporary:
-                output = os.path.join(temporary, 'old.pdf')
-                render_shared_diff_pdf(old_path, report, 'old', output)
-                with open(output, 'rb') as file:
-                    data = file.read()
+            # Drawing the marks takes many seconds, so keep the result until
+            # the report is rebuilt.
+            old_diff = os.path.join(folder, f'{record_id}_old_diff.pdf')
+            if not (os.path.isfile(old_diff) and os.path.getmtime(old_diff) >= os.path.getmtime(report_path)):
+                with tempfile.TemporaryDirectory(dir=folder) as temporary:
+                    output = os.path.join(temporary, 'old.pdf')
+                    render_shared_diff_pdf(old_path, report, 'old', output)
+                    os.replace(output, old_diff)
+            with open(old_diff, 'rb') as file:
+                data = file.read()
             return send_file(io.BytesIO(data), mimetype='application/pdf',
                              as_attachment=request.args.get('download') == '1',
                              download_name='舊版差異比對.pdf')
@@ -69,6 +75,18 @@ def mapping_diff_pdf(record_id, side):
     return send_file(io.BytesIO(data), mimetype='application/pdf',
                      as_attachment=request.args.get('download') == '1',
                      download_name='舊版差異比對.pdf')
+
+
+def matching_pages(record_id):
+    """Return [old page, new page] pairs used to scroll both PDFs together."""
+    csv_path = os.path.join(current_app.root_path, Mapping_Folder, record_id, f"{record_id}.csv")
+    if not os.path.isfile(csv_path):
+        return []
+    with open(csv_path, encoding="utf-8-sig", newline="") as csv_file:
+        return ascending_pairs(
+            (int(float(row["Old_Page"])), int(float(row["New_Page"])))
+            for row in csv.DictReader(csv_file)
+            if row.get("Mode") in ("Global", "Local") and row.get("New_Page") not in (None, "", "nan"))
 
 
 def delete_mapping_artifacts(record_id):
@@ -455,7 +473,7 @@ def mapping_diff(record_id):
         try:
             with open(report_path, 'r', encoding='utf-8') as report_file:
                 report = json.load(report_file)
-            if report.get("status") == "SUCCESS" and report.get("schema_version", 0) < 9:
+            if report.get("status") == "SUCCESS" and report.get("schema_version", 0) < 15:
                 report = None
         except (OSError, ValueError):
             report = {"status": "ERROR", "changes": [], "change_count": 0}
@@ -497,5 +515,6 @@ def mapping_diff(record_id):
         "mapping_diff.html",
         record=rows[0],
         report=report,
+        page_pairs=matching_pages(record_id),
         is_processing=report is None and not rows[0]["Status"],
     )
