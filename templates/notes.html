@@ -117,6 +117,17 @@
                                             {% endif %}
                                         </div>
                                     </div>
+                                    {% if row.Unsure %}
+                                    <details class="alert alert-warning small py-2 px-3 mt-3 mb-0">
+                                        <summary class="fw-bold">有 {{ row.Unsure|length }} 個筆記找不到原文，請確認位置</summary>
+                                        <div class="mt-2">新版找不到這些筆記原本的文字，可能已經改寫或刪除。筆記先放在推算的頁面，位置與舊版相同，現在標到的內容可能不對。</div>
+                                        <ul class="mb-0 mt-1 ps-3 overflow-auto text-break" style="max-height: 240px;">
+                                            {% for note in row.Unsure %}
+                                            <li>舊版第 {{ note.page }} 頁 → 新版第 {{ note.new_page }} 頁，{{ note.kind }}{% if note.text %}：「{{ note.text }}」{% endif %}</li>
+                                            {% endfor %}
+                                        </ul>
+                                    </details>
+                                    {% endif %}
                                 </div>
 
                                 <div class="d-flex gap-2 ms-md-auto flex-shrink-0 mt-3 mt-md-0 border-start-md ps-md-2">

@@ -715,6 +715,52 @@ class ComparisonTests(unittest.TestCase):
             page = doc[2]
             self.assertTrue(any(a.type[1] == 'Highlight' for a in page.annots() or []))
 
+    def test_notes_of_unmatched_pages_are_kept(self):
+        from modules.move_annotation.pdf_annotation_migrate import migrate_all_to_pdf
+        lines = ['Alpha definition of the registry', 'Removed paragraph about screening', 'Gamma follow up interval']
+        old = self.pdf('old.pdf', [lines[0], f'{lines[1]}\n{lines[2]}', 'Delta closing section'])
+        new = self.pdf('new.pdf', [lines[0], lines[2], 'Delta closing section'])
+        with fitz.open(old) as doc:
+            for text in lines[1:]:
+                doc[1].add_highlight_annot(doc[1].search_for(text)[0])
+            doc.save(self.root / 'notes.pdf')
+        csv_path = self.root / 'pages.csv'
+        csv_path.write_text('Old_Page,New_Page\n1,1\n2,\n3,3\n', encoding='utf-8-sig')
+        result = self.root / 'moved.pdf'
+        unsure = migrate_all_to_pdf(str(self.root / 'notes.pdf'), new, str(csv_path), str(result))
+        # 原文還在的跟著原文走；原文已刪除的保留在推算的頁面並列出來
+        self.assertEqual([(n['page'], n['new_page'], n['kind']) for n in unsure], [(2, 2, 'Highlight')])
+        self.assertEqual(unsure[0]['text'], lines[1].replace(' ', ''))
+        with fitz.open(result) as doc:
+            page = doc[1]
+            notes = list(page.annots())
+            self.assertEqual(len(notes), 2)
+            target = page.search_for(lines[2])[0]
+            self.assertTrue(any(abs(note.rect.y0 - target.y0) < 6 for note in notes))
+
+    def test_expected_page_stays_between_matched_pages(self):
+        from modules.move_annotation.pdf_annotation_migrate import expected_page
+        self.assertEqual(expected_page(22, (16, 16), (23, 23), 204), 22)
+        self.assertEqual(expected_page(99, (96, 96), (101, 97), 204), 96)
+        self.assertEqual(expected_page(0, None, (2, 4), 10), 2)
+        self.assertEqual(expected_page(12, (9, 8), None, 10), 9)
+
+    def test_picture_page_is_not_taken_for_an_added_blank_page(self):
+        import json
+        from modules.move_annotation.create_template import generate_dynamic_template
+        old = self.pdf('old.pdf', ['First page text', '', 'Third page text'])
+        with fitz.open(old) as doc:
+            pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 2, 2), 0)
+            doc[1].insert_image(fitz.Rect(20, 100, 100, 200), pixmap=pixmap)
+            doc.save(self.root / 'picture.pdf')
+        picture = str(self.root / 'picture.pdf')
+        json_path = self.root / 'record.json'
+        json_path.write_text(json.dumps({'blank_pages': {'old_blanks': get_blanks(picture)}}))
+        csv_path = self.root / 'pages.csv'
+        csv_path.write_text('Old_Page,New_Page\n1,1\n2,2\n3,3\n', encoding='utf-8-sig')
+        args = (picture, str(json_path), str(csv_path), picture, str(self.root / 'T.pdf'), str(self.root / 'M.csv'))
+        self.assertFalse(generate_dynamic_template(*args, picture))
+
     def test_scanned_page_is_not_treated_as_blank_note_page(self):
         path = self.root / 'scan.pdf'
         with fitz.open() as doc:

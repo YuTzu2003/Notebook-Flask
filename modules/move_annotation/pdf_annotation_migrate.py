@@ -3,6 +3,7 @@ import re
 import math
 import statistics
 import logging
+import unicodedata
 import pymupdf as fitz
 import pdfrw
 import pandas as pd
@@ -286,29 +287,112 @@ def find_precise_offset(page_old, page_new, old_rect, processed_offsets, spans_c
 
     return 0, 0, None, "兜底零位移", 0
 
+# 頁面文字與前後文
+def get_page_chars(page, rawdict_cache=None):
+    if rawdict_cache is not None:
+        key = (id(page.parent), page.number)
+        if key in rawdict_cache:
+            return rawdict_cache[key]
+    raw = page.get_text("rawdict")
+    chars = []
+    for block in raw.get("blocks", []):
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                for char in span.get("chars", []):
+                    c = char.get("c")
+                    bbox = char.get("bbox")
+                    if c and bbox:
+                        c_clean = c.strip()
+                        if c_clean:
+                            chars.append((bbox[0], bbox[1], bbox[2], bbox[3], c_clean))
+    if rawdict_cache is not None:
+        rawdict_cache[(id(page.parent), page.number)] = chars
+    return chars
+
+
+def local_context(page, rect, radius=16):
+    words = page.get_text("words", sort=True)
+    if not words:
+        return ""
+    touched = [
+        index for index, word in enumerate(words)
+        if rect.intersects(fitz.Rect(word[:4]))
+    ]
+    if not touched:
+        return ""
+    start = max(0, min(touched) - radius)
+    end = min(len(words), max(touched) + radius + 1)
+    return "".join("".join(word[4].split()) for word in words[start:end])
+
+
+def row_context(page, rect):
+    vertical_padding = max(10, rect.height * 0.35)
+    row_words = [
+        word for word in page.get_text("words")
+        if word[3] >= rect.y0 - vertical_padding and word[1] <= rect.y1 + vertical_padding
+    ]
+    row_words.sort(key=lambda word: (round(word[1] / 8), word[0]))
+    return "".join("".join(word[4].split()) for word in row_words)
+
+
+def hit_context_score(page_new, source_local, source_row, hit):
+    target_local = local_context(page_new, hit)
+    target_row = row_context(page_new, hit)
+    return (fuzz.ratio(source_row, target_row) * 0.7 + fuzz.ratio(source_local, target_local) * 0.2 + fuzz.partial_ratio(source_local, target_local) * 0.1)
+
+
+def quad_rectangles(quadpoints, page_height):
+    points = [float(x) for x in quadpoints or []]
+    return [
+        fitz.Rect(min(points[i:i+8:2]), page_height - max(points[i+1:i+8:2]),
+                  max(points[i:i+8:2]), page_height - min(points[i+1:i+8:2]))
+        for i in range(0, len(points) - 7, 8)
+    ]
+
+# 標記範圍內的文字，只留文字與數字，並忽略全形半形和大小寫
+def marked_text(page, rects, rawdict_cache=None):
+    text = ""
+    for char in get_page_chars(page, rawdict_cache):
+        char_rect = fitz.Rect(char[:4])
+        if any(rect.intersects(char_rect) and
+               (rect & char_rect).get_area() / max(char_rect.get_area(), 1) > 0.3 for rect in rects):
+            normalized = unicodedata.normalize("NFKC", char[4]).lower()[:1]
+            if normalized.isalnum():
+                text += normalized
+    return text
+
+def same_text_score(page_old, old_rect, old_quadpoints, page_new, text_result, rawdict_cache=None):
+    """標記要換頁時，確認找到的是同一段文字；不是就回傳 None。"""
+    quads, new_rect, _ = text_result
+    old_rects = quad_rectangles(old_quadpoints, page_old.rect.height) or [old_rect]
+    source = marked_text(page_old, old_rects, rawdict_cache)
+    found = marked_text(page_new, quad_rectangles(quads, page_new.rect.height), rawdict_cache)
+    if sum(char.isalpha() for char in source) >= 6:
+        score = fuzz.ratio(source, found)
+        return score if score >= 80 else None
+    # 數字和短詞到處都有，必須完全相同，而且前後文也要相符
+    if not source or source != found:
+        return None
+    new_h = page_new.rect.height
+    hit = fitz.Rect(new_rect[0], new_h - new_rect[3], new_rect[2], new_h - new_rect[1])
+    context = hit_context_score(page_new, local_context(page_old, old_rect), row_context(page_old, old_rect), hit)
+    return 100 if context >= 60 else None
+
+# 沒有配對的舊頁，用前後有配對的頁面 (舊頁, 新頁) 推算內容應該在新版的哪一頁
+def expected_page(page, before, after, page_count):
+    if before:
+        guess = before[1] + page - before[0]
+    elif after:
+        guess = max(0, after[1] - (after[0] - page))
+    else:
+        guess = page
+    last = page_count - 1
+    if after:
+        last = max(after[1] - 1, before[1] if before else 0)
+    return min(guess, last)
+
 # 全文 context 模糊比對演算法 (適用於劃線、螢光筆)
 def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None, words_cache=None, old_quadpoints=None):
-    def get_page_chars(page):
-        if rawdict_cache is not None:
-            key = (id(page.parent), page.number)
-            if key in rawdict_cache:
-                return rawdict_cache[key]
-        raw = page.get_text("rawdict")
-        chars = []
-        for block in raw.get("blocks", []):
-            for line in block.get("lines", []):
-                for span in line.get("spans", []):
-                    for char in span.get("chars", []):
-                        c = char.get("c")
-                        bbox = char.get("bbox")
-                        if c and bbox:
-                            c_clean = c.strip()
-                            if c_clean:
-                                chars.append((bbox[0], bbox[1], bbox[2], bbox[3], c_clean))
-        if rawdict_cache is not None:
-            rawdict_cache[(id(page.parent), page.number)] = chars
-        return chars
-
     def get_words(p):
         if words_cache is not None:
             key = (id(p.parent), p.number)
@@ -318,7 +402,7 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
         return p.get_text("words")
 
     # 1. 提取舊頁面中被標記覆蓋的字元
-    old_chars = get_page_chars(page_old)
+    old_chars = get_page_chars(page_old, rawdict_cache)
     
     quad_rects = []
     old_h = page_old.rect.height
@@ -356,34 +440,6 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
 
     if not covered_indices:
         return None
-
-    def local_context(page, rect, radius=16):
-        words = page.get_text("words", sort=True)
-        if not words:
-            return ""
-        touched = [
-            index for index, word in enumerate(words)
-            if rect.intersects(fitz.Rect(word[:4]))
-        ]
-        if not touched:
-            return ""
-        start = max(0, min(touched) - radius)
-        end = min(len(words), max(touched) + radius + 1)
-        return "".join("".join(word[4].split()) for word in words[start:end])
-
-    def row_context(page, rect):
-        vertical_padding = max(10, rect.height * 0.35)
-        row_words = [
-            word for word in page.get_text("words")
-            if word[3] >= rect.y0 - vertical_padding and word[1] <= rect.y1 + vertical_padding
-        ]
-        row_words.sort(key=lambda word: (round(word[1] / 8), word[0]))
-        return "".join("".join(word[4].split()) for word in row_words)
-
-    def hit_context_score(source_local, source_row, hit):
-        target_local = local_context(page_new, hit)
-        target_row = row_context(page_new, hit)
-        return (fuzz.ratio(source_row, target_row) * 0.7 + fuzz.ratio(source_local, target_local) * 0.2 + fuzz.partial_ratio(source_local, target_local) * 0.1)
 
     def result_from_direct_hit(hit, exact_chars=None):
         new_h = page_new.rect.height
@@ -453,7 +509,7 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
         return groups
 
     compact_covered = "".join(old_chars[index][4] for index in covered_indices)
-    new_chars = get_page_chars(page_new)
+    new_chars = get_page_chars(page_new, rawdict_cache)
     compact_new = "".join(char[4] for char in new_chars)
     direct_matches = []
     if len(compact_covered) >= 2 and compact_new:
@@ -481,7 +537,7 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
         source_y = (old_rect_f.y0 + old_rect_f.y1) / 2 / max(page_old.rect.height, 1)
         scored_matches = []
         for hit, exact_chars in direct_matches:
-            context_score = hit_context_score(source_context, source_row, hit)
+            context_score = hit_context_score(page_new, source_context, source_row, hit)
             hit_x = (hit.x0 + hit.x1) / 2 / max(page_new.rect.width, 1)
             hit_y = (hit.y0 + hit.y1) / 2 / max(page_new.rect.height, 1)
             score = context_score - 45 * abs(hit_y - source_y) - 12 * abs(hit_x - source_x)
@@ -510,7 +566,7 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
         source_y = (old_rect_f.y0 + old_rect_f.y1) / 2 / max(page_old.rect.height, 1)
         scored_hits = []
         for hit in direct_hits:
-            context_score = hit_context_score(source_context, source_row, hit)
+            context_score = hit_context_score(page_new, source_context, source_row, hit)
             hit_x = (hit.x0 + hit.x1) / 2 / max(page_new.rect.width, 1)
             hit_y = (hit.y0 + hit.y1) / 2 / max(page_new.rect.height, 1)
             position_penalty = 45 * abs(hit_y - source_y) + 12 * abs(hit_x - source_x)
@@ -534,7 +590,7 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
                     continue
                 seen_fragments.add(fragment)
                 for hit in page_new.search_for(fragment):
-                    score = hit_context_score(source_context, source_row, hit)
+                    score = hit_context_score(page_new, source_context, source_row, hit)
                     fragment_hits.append((score, len(fragment), hit))
         if fragment_hits:
             fragment_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -543,7 +599,7 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
                 return result_from_direct_hit(best_hit)
 
     # 2. 獲取新頁面字元
-    new_chars = get_page_chars(page_new)
+    new_chars = get_page_chars(page_new, rawdict_cache)
     if not new_chars:
         return None
 
@@ -701,6 +757,7 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
 
 # PDF Main Pipeline
 def migrate_all_to_pdf(old_pdf, new_pdf, csv_mapping, output_pdf, diff_pages_str=""):
+    """搬移筆記，回傳找不到原文、需要使用者確認位置的筆記。"""
     PN = pdfrw.PdfName
     reader_old = pdfrw.PdfReader(old_pdf)
     reader_new = pdfrw.PdfReader(new_pdf)
@@ -833,6 +890,9 @@ def migrate_all_to_pdf(old_pdf, new_pdf, csv_mapping, output_pdf, diff_pages_str
 
             result = find_text_based_position(old_page, doc_new[candidate_idx], old_rect,rawdict_cache, words_cache, old_quadpoints)
             if not result:
+                continue
+            if same_text_score(old_page, old_rect, old_quadpoints, doc_new[candidate_idx],
+                               result, rawdict_cache) is None:
                 continue
 
             candidate_text = "".join(doc_new[candidate_idx].get_text("text").split())
@@ -1112,6 +1172,141 @@ def migrate_all_to_pdf(old_pdf, new_pdf, csv_mapping, output_pdf, diff_pages_str
         dy = statistics.median(page_offsets[target_idx])
         y = min(max(0, line_y + dy), target_page.rect.height)
         return (target_idx,fitz.Point(old_rect.x0 / old_page.rect.width * target_page.rect.width, y),fitz.Point(old_rect.x1 / old_page.rect.width * target_page.rect.width, y))
+
+    # 搬移一個註解；found_rect 是依文字找到的新位置，沒有時只套用位移
+    def move_annotation(annot, subtype, r, dx, dy, found_rect=None):
+        # 註解屬性清理與平移寫入：
+        # 1. 對於 FreeText，保留 /AP 與 /DA 屬性以完整顯示中文字型。
+        # 2. 對於螢光筆與底線等，刪除舊的 /AP 外觀流，強迫 PDF 閱讀器根據新的 /QuadPoints 重新生成正確的畫筆外觀，避免劃一大片。
+        if subtype in ['/Highlight', '/Underline', '/StrikeOut', '/Squiggly', '/Line']:
+            for key in ['/AP', '/RD', '/IT']:
+                if annot.get(key):
+                    del annot[key]
+        elif subtype == '/FreeText' and (abs(dx) > .1 or abs(dy) > .1):
+            # PDF-XChange may retain a FreeText appearance stream at the
+            # old visual position even after /Rect has moved.  Keep /DA
+            # (font settings), but discard the stale appearance so the
+            # viewer redraws it in the new rectangle.
+            for key in ['/AP']:
+                if annot.get(key):
+                    del annot[key]
+
+        new_rect = found_rect or [r[0] + dx, r[1] - dy, r[2] + dx, r[3] - dy]
+        annot.Rect = pdfrw.PdfArray([pdfrw.PdfObject(f"{x:.4f}") for x in new_rect])
+
+        # QuadPoints、Vertices與箭頭端點
+        if not found_rect or subtype not in ['/Highlight', '/Underline', '/StrikeOut', '/Squiggly']:
+            for key_name in ['QuadPoints', 'Vertices', 'L']:
+                val = annot.get(PN(key_name))
+                if val:
+                    pts = [float(x) for x in val]
+                    new_pts = [pdfrw.PdfObject(f"{(pts[i]+dx if i%2==0 else pts[i]-dy):.4f}") for i in range(len(pts))]
+                    annot[PN(key_name)] = pdfrw.PdfArray(new_pts)
+
+        # InkList畫筆跡劃線
+        il = annot.get('/InkList')
+        if il:
+            new_ink = pdfrw.PdfArray()
+            for path in il:
+                pts = [float(x) for x in path]
+                new_path = [pdfrw.PdfObject(f"{(pts[i]+dx if i%2==0 else pts[i]-dy):.4f}") for i in range(len(pts))]
+                new_ink.append(pdfrw.PdfArray(new_path))
+            annot.InkList = new_ink
+
+    def place_annotation(annot, target_idx):
+        target_page = reader_new.pages[target_idx]
+        if annot.get('/P'):
+            annot.P = target_page
+        if not target_page.Annots:
+            target_page.Annots = pdfrw.PdfArray()
+        target_page.Annots.append(annot)
+
+    # 在 pages 範圍內找沒有配對的舊頁上的筆記：先用標記的文字，沒有文字的用周圍的文字
+    def find_unmatched(old_idx, pages, old_rect, quadpoints, marks_text):
+        old_page = doc_old[old_idx]
+        by_text = marks_text and marked_text(old_page, [old_rect], rawdict_cache)
+        best = None
+        for idx in pages:
+            if not sections_match(old_sections[old_idx], new_sections[idx]):
+                continue
+            new_page = doc_new[idx]
+            if by_text:
+                result = find_text_based_position(old_page, new_page, old_rect, rawdict_cache, words_cache, quadpoints)
+                likeness = result and same_text_score(old_page, old_rect, quadpoints, new_page, result, rawdict_cache)
+                if not likeness:
+                    continue
+                score = likeness + context_score(old_page, old_rect, new_page) / 100
+                found = (idx, result, 0, 0)
+            else:
+                dx, dy, _, _, count = find_precise_offset(
+                    old_page, new_page, old_rect, [], spans_cache, allow_group=False, prefer_context=True
+                )
+                if count < 4:
+                    continue
+                score, found = count, (idx, None, dx, dy)
+            if best is None or score > best[0]:
+                best = (score, found)
+        return best[1] if best else None
+
+    # 沒有配對的舊頁也可能有筆記。找得到原文就搬過去；找不到就保留原本的位置，
+    # 放在推算的頁面並列入 unsure，提醒使用者確認。
+    def place_unmatched_pages():
+        unsure = []
+        pairs = sorted((old, new) for old, new in mapping.items() if 0 <= new < len(doc_new))
+        mapped = {old for old, _ in pairs}
+        for old_idx in range(len(doc_old)):
+            annots = reader_old.pages[old_idx].Annots
+            if old_idx in mapped or not annots:
+                continue
+            before = next((pair for pair in reversed(pairs) if pair[0] < old_idx), None)
+            after = next((pair for pair in pairs if pair[0] > old_idx), None)
+            pages = range(before[1] if before else 0, (after[1] if after else len(doc_new) - 1) + 1)
+            expected = expected_page(old_idx, before, after, len(doc_new))
+            old_page = doc_old[old_idx]
+            old_h = old_page.rect.height
+            followers, targets = [], {}
+            for annot in annots:
+                subtype = annot.get('/Subtype')
+                owner = annot.get('/IRT') or annot.get('/Parent')
+                if owner is not None:
+                    followers.append((annot, owner))  # 彈出視窗與回覆跟著所屬的筆記
+                    continue
+                if subtype in ['/Popup', '/Link', '/Widget']:
+                    continue
+                markup = subtype in ['/Highlight', '/Underline', '/StrikeOut', '/Squiggly']
+                marks_text = markup or subtype in ['/Square', '/Circle', '/Redact']
+                found, old_rect = None, None
+                if annot.get('/Rect'):
+                    r = [float(x) for x in annot['/Rect']]
+                    old_rect = fitz.Rect(r[0], old_h - r[3], r[2], old_h - r[1])
+                    found = find_unmatched(old_idx, pages, old_rect, annot.get(PN('QuadPoints')), marks_text)
+                if found:
+                    target_idx, text_result, dx, dy = found
+                    new_rect = None
+                    if text_result:
+                        quads, text_rect, text_rect_old = text_result
+                        if markup:
+                            annot[PN('QuadPoints')] = pdfrw.PdfArray([pdfrw.PdfObject(f"{x:.4f}") for x in quads])
+                            new_rect = [min(quads[0::2]), min(quads[1::2]), max(quads[0::2]), max(quads[1::2])]
+                        else:
+                            new_rect = [text_rect[i] + r[i] - text_rect_old[i] for i in range(4)]
+                        dx, dy = new_rect[0] - r[0], r[1] - new_rect[1]
+                    move_annotation(annot, subtype, r, dx, dy, new_rect)
+                else:
+                    target_idx = expected
+                    text = annot.Contents.to_unicode().strip() if annot.Contents else ""
+                    if not text and marks_text and old_rect:
+                        text = "".join(old_page.get_text("text", clip=old_rect).split())
+                    # 符號字型的項目符號在網頁上只會顯示成方框
+                    text = "".join(c for c in text if not '\ue000' <= c <= '\uf8ff')[:60]
+                    unsure.append({"page": old_idx + 1, "new_page": target_idx + 1,
+                                   "kind": str(subtype or "").lstrip("/"), "text": text})
+                place_annotation(annot, target_idx)
+                targets[id(annot)] = target_idx
+            for annot, owner in followers:
+                if id(owner) in targets:
+                    place_annotation(annot, targets[id(owner)])
+        return unsure
 
     for old_idx, new_idx in mapping.items():
         if old_idx >= len(doc_old) or new_idx >= len(doc_new): continue
@@ -1462,51 +1657,10 @@ def migrate_all_to_pdf(old_pdf, new_pdf, csv_mapping, output_pdf, diff_pages_str
                     old_idx + 1, target_new_idx + 1, status, dx, dy
                 )
 
-            # 註解屬性清理與平移寫入：
-            # 1. 對於 FreeText，保留 /AP 與 /DA 屬性以完整顯示中文字型。
-            # 2. 對於螢光筆與底線等，刪除舊的 /AP 外觀流，強迫 PDF 閱讀器根據新的 /QuadPoints 重新生成正確的畫筆外觀，避免劃一大片。
-            if subtype in ['/Highlight', '/Underline', '/StrikeOut', '/Squiggly', '/Line']:
-                for key in ['/AP', '/RD', '/IT']:
-                    if annot.get(key):
-                        del annot[key]
-            elif subtype == '/FreeText' and (abs(dx) > .1 or abs(dy) > .1):
-                # PDF-XChange may retain a FreeText appearance stream at the
-                # old visual position even after /Rect has moved.  Keep /DA
-                # (font settings), but discard the stale appearance so the
-                # viewer redraws it in the new rectangle.
-                for key in ['/AP']:
-                    if annot.get(key):
-                        del annot[key]
+            move_annotation(annot, subtype, r, dx, dy, new_rect_annot if text_result else None)
+            place_annotation(annot, target_new_idx)
 
-            new_rect = [r[0] + dx, r[1] - dy, r[2] + dx, r[3] - dy]
-            if text_result:
-                new_rect = new_rect_annot
-            annot.Rect = pdfrw.PdfArray([pdfrw.PdfObject(f"{x:.4f}") for x in new_rect])
-
-            # QuadPoints、Vertices與箭頭端點
-            if not text_result or subtype not in ['/Highlight', '/Underline', '/StrikeOut', '/Squiggly']:
-                for key_name in ['QuadPoints', 'Vertices', 'L']:
-                    val = annot.get(PN(key_name))
-                    if val:
-                        pts = [float(x) for x in val]
-                        new_pts = [pdfrw.PdfObject(f"{(pts[i]+dx if i%2==0 else pts[i]-dy):.4f}") for i in range(len(pts))]
-                        annot[PN(key_name)] = pdfrw.PdfArray(new_pts)
-
-            # InkList畫筆跡劃線
-            il = annot.get('/InkList')
-            if il:
-                new_ink = pdfrw.PdfArray()
-                for path in il:
-                    pts = [float(x) for x in path]
-                    new_path = [pdfrw.PdfObject(f"{(pts[i]+dx if i%2==0 else pts[i]-dy):.4f}") for i in range(len(pts))]
-                    new_ink.append(pdfrw.PdfArray(new_path))
-                annot.InkList = new_ink
-            p_target_p = reader_new.pages[target_new_idx]
-            if annot.get('/P'):
-                annot.P = p_target_p
-            if not p_target_p.Annots:
-                p_target_p.Annots = pdfrw.PdfArray()
-            p_target_p.Annots.append(annot)
+    unsure = place_unmatched_pages()
     writer = pdfrw.PdfWriter()
     writer.write(output_pdf, reader_new)
     doc_old.close()
@@ -1532,3 +1686,4 @@ def migrate_all_to_pdf(old_pdf, new_pdf, csv_mapping, output_pdf, diff_pages_str
             final_doc.save(tmp_pdf)
             final_doc.close()
             os.replace(tmp_pdf, output_pdf)
+    return unsure

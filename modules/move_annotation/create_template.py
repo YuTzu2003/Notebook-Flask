@@ -1,13 +1,18 @@
+import os
 import pymupdf as fitz
 import pandas as pd
 from modules.move_annotation.detect_blankPage import get_pdf_blank_pages, get_json_blank_pages, compare_shifted_pages
 
-def generate_dynamic_template(user_pdf_path, json_path, csv_path, original_template_path, output_template_path, output_csv_path):
+def generate_dynamic_template(user_pdf_path, json_path, csv_path, original_template_path, output_template_path, output_csv_path, old_version_path=None):
     # 掃描使用者 PDF 的空白頁
     user_blanks, total_user_pages = get_pdf_blank_pages(user_pdf_path)
     
-    # 取得舊版的空白頁
-    sys_old_blanks = get_json_blank_pages(json_path)
+    # 取得舊版的空白頁。舊版檔案還在時用同一套規則掃描：JSON 不含只有圖片的頁面，
+    # 直接拿來比會把那些頁當成使用者加的空白頁，後面的筆記全部錯開
+    if old_version_path and os.path.exists(old_version_path):
+        sys_old_blanks, _ = get_pdf_blank_pages(old_version_path)
+    else:
+        sys_old_blanks = get_json_blank_pages(json_path)
     
     # 比對找出筆記額外新增的空白頁
     matched_pages, inserted_blanks = compare_shifted_pages(sys_old_blanks, user_blanks)

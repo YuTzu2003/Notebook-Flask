@@ -43,7 +43,7 @@ def safe_upload_filename(filename):
     # Leave room for the "Move_" prefix and stay within common Windows filename limits.
     return f"{stem[:235 - len(extension)]}{extension}"
 
-def run_migrate_background(app, transfer_id, old_pdf_path, new_pdf_path, csv_mapping, output_pdf, diff_pages_str, output_filename, json_path):
+def run_migrate_background(app, transfer_id, old_pdf_path, new_pdf_path, csv_mapping, output_pdf, diff_pages_str, output_filename, json_path, old_version_path=None):
     with app.app_context():
         migrate_semaphore.acquire()
         try:
@@ -54,7 +54,7 @@ def run_migrate_background(app, transfer_id, old_pdf_path, new_pdf_path, csv_map
             
             has_inserted_blanks = False
             try:
-                has_inserted_blanks = generate_dynamic_template( old_pdf_path,json_path, csv_mapping,new_pdf_path, dynamic_template_path,dynamic_csv_path)
+                has_inserted_blanks = generate_dynamic_template( old_pdf_path,json_path, csv_mapping,new_pdf_path, dynamic_template_path,dynamic_csv_path,old_version_path)
             except Exception as e:
                 print("Dynamic Template Generation Error:", e)
                 
@@ -65,7 +65,9 @@ def run_migrate_background(app, transfer_id, old_pdf_path, new_pdf_path, csv_map
                 actual_new_pdf = new_pdf_path
                 actual_csv = csv_mapping
 
-            migrate_all_to_pdf(old_pdf_path, actual_new_pdf, actual_csv, output_pdf, diff_pages_str)
+            unsure = migrate_all_to_pdf(old_pdf_path, actual_new_pdf, actual_csv, output_pdf, diff_pages_str)
+            with open(os.path.join(base_dir, "unsure.json"), "w", encoding="utf-8") as file:
+                json.dump(unsure, file, ensure_ascii=False)
             time.sleep(1.5)
             sql = "UPDATE dbo.NoteTransferHistory SET ResultName = ? WHERE TransferID = ?"
             execute_query(sql, (output_filename, transfer_id))
@@ -77,6 +79,21 @@ def run_migrate_background(app, transfer_id, old_pdf_path, new_pdf_path, csv_map
             return False
         finally:
             migrate_semaphore.release()
+
+NOTE_KINDS = {
+    "Highlight": "螢光標記", "Underline": "底線", "Squiggly": "波浪底線", "StrikeOut": "刪除線",
+    "FreeText": "文字方塊", "Text": "便利貼", "Square": "方框", "Circle": "圓框", "Line": "線條",
+    "PolyLine": "折線", "Polygon": "多邊形", "Ink": "手寫", "Stamp": "圖章", "FileAttachment": "附加檔案",
+}
+
+def unsure_notes(transfer_id):
+    """找不到原文、只能先放在推算位置的筆記；較早的紀錄沒有這項資料。"""
+    path = os.path.join(current_app.root_path, Note_Folder, transfer_id if transfer_id.startswith("note") else f"note{transfer_id}", "unsure.json")
+    try:
+        with open(path, encoding="utf-8") as file:
+            return [{**note, "kind": NOTE_KINDS.get(note["kind"], "筆記")} for note in json.load(file)]
+    except (OSError, ValueError):
+        return []
 
 @bp_notes.route("/notes", methods=["GET"])
 @login_required
@@ -109,6 +126,8 @@ def notes_page():
                     WHERE H.UserID = ?
                     ORDER BY {order_col} {order_dir}"""
     history = execute_query(sql_history, (user_id,))
+    for row in history:
+        row["Unsure"] = unsure_notes(row["TransferID"])
     return render_template("notes.html", mapping_history=mapping_history, history=history,current_sort=sort_by)
 
 
@@ -123,7 +142,7 @@ def migrate_pdf_api():
         if not mapping_id:
             return jsonify({"status": "error", "message": "未選擇版本比對紀錄"})
 
-        sql = """SELECT MappingRecord.NewDocID FROM MappingRecord WHERE MappingRecord.RecordID = ?"""
+        sql = """SELECT MappingRecord.OldDocID, MappingRecord.NewDocID FROM MappingRecord WHERE MappingRecord.RecordID = ?"""
         TransferID = "note" + uuid.uuid4().hex[:8]
         row = execute_query(sql, (mapping_id,))[0]
         target_new_pdf_path = os.path.join(Mapping_Folder, mapping_id, f"{mapping_id}_template.pdf")
@@ -169,6 +188,7 @@ def migrate_pdf_api():
             "diff_pages_str": diff_pages_str,
             "output_filename": output_filename,
             "json_path": json_path,
+            "old_version_path": os.path.join(VERSION_Folder, f"{row['OldDocID']}.pdf"),
         }
         if enqueue_task(TransferID, "migration", user_id, task_payload):
             return jsonify({"status": "success", "message": "筆記轉移已加入排隊。"})
