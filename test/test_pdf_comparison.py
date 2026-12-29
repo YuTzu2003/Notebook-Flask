@@ -761,6 +761,38 @@ class ComparisonTests(unittest.TestCase):
         args = (picture, str(json_path), str(csv_path), picture, str(self.root / 'T.pdf'), str(self.root / 'M.csv'))
         self.assertFalse(generate_dynamic_template(*args, picture))
 
+    def test_notes_stay_on_their_text_when_pages_are_cropped_differently(self):
+        from modules.move_annotation.pdf_annotation_migrate import migrate_all_to_pdf
+        text = 'Population density of the reporting area'
+        plain = self.pdf('plain.pdf', [text])
+        crops = {'none': None, 'left': fitz.Rect(30, 20, 560, 800), 'other': fitz.Rect(10, 40, 590, 830)}
+        csv_path = self.root / 'pages.csv'
+        csv_path.write_text('Old_Page,New_Page\n1,1\n', encoding='utf-8-sig')
+        for name, crop in crops.items():
+            with fitz.open(plain) as doc:
+                if crop:
+                    doc[0].set_cropbox(crop)
+                doc.save(self.root / f'new_{name}.pdf')
+                page = doc[0]
+                page.add_highlight_annot(page.search_for('density')[0])
+                page.add_rect_annot(page.search_for('Population')[0])
+                doc.save(self.root / f'old_{name}.pdf')
+        for old in crops:
+            for new in crops:
+                with self.subTest(old=old, new=new):
+                    source, target = self.root / f'old_{old}.pdf', self.root / f'new_{new}.pdf'
+                    before = source.read_bytes(), target.read_bytes()
+                    result = self.root / f'{old}_{new}.pdf'
+                    migrate_all_to_pdf(str(source), str(target), str(csv_path), str(result))
+                    self.assertEqual((source.read_bytes(), target.read_bytes()), before)
+                    with fitz.open(result) as doc, fitz.open(target) as expected:
+                        page = doc[0]
+                        self.assertEqual(page.cropbox, expected[0].cropbox)
+                        notes = {annot.type[1]: annot.rect for annot in page.annots()}
+                        for kind, word in (('Highlight', 'density'), ('Square', 'Population')):
+                            self.assertLess(abs(notes[kind].x0 - page.search_for(word)[0].x0), 5)
+                            self.assertLess(abs(notes[kind].y0 - page.search_for(word)[0].y0), 5)
+
     def test_scanned_page_is_not_treated_as_blank_note_page(self):
         path = self.root / 'scan.pdf'
         with fitz.open() as doc:

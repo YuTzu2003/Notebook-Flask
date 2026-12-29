@@ -756,12 +756,29 @@ def find_text_based_position(page_old, page_new, old_rect_f, rawdict_cache=None,
 
 
 # PDF Main Pipeline
+def open_uncropped(path):
+    """開啟 PDF，讓頁面座標與筆記座標使用同一個原點。
+
+    頁面有裁邊時，PyMuPDF 從看得見的左上角量文字，筆記卻是從未裁切的頁面量，
+    兩份 PDF 裁邊不同時筆記就會偏移。這裡只改記憶體中的內容，不會改到檔案。
+    """
+    doc = fitz.open(path)
+    for index in range(len(doc)):
+        page = doc[index]
+        media = page.mediabox
+        if (media.x0 == 0 and media.y0 == 0 and page.cropbox == media) or media.x1 <= 0 or media.y1 <= 0:
+            continue
+        for key in ('MediaBox', 'CropBox'):
+            doc.xref_set_key(page.xref, key, f"[0 0 {media.x1:.6f} {media.y1:.6f}]")
+    return doc
+
+
 def migrate_all_to_pdf(old_pdf, new_pdf, csv_mapping, output_pdf, diff_pages_str=""):
     """搬移筆記，回傳找不到原文、需要使用者確認位置的筆記。"""
     PN = pdfrw.PdfName
     reader_old = pdfrw.PdfReader(old_pdf)
     reader_new = pdfrw.PdfReader(new_pdf)
-    doc_old, doc_new = fitz.open(old_pdf), fitz.open(new_pdf)   
+    doc_old, doc_new = open_uncropped(old_pdf), open_uncropped(new_pdf)   
     df = pd.read_csv(csv_mapping, encoding="utf-8-sig")
     df.columns = df.columns.str.strip()
     mapping = {}
