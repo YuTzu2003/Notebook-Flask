@@ -224,6 +224,15 @@
                             </div>
                         </div>
                     </div>
+                    {% if row.Error and session.Position in ('Admin', 'CTR') %}
+                    <div class="alert alert-danger mt-4 mb-0">
+                        <div class="fw-bold mb-1">失敗原因</div>
+                        <div>{{ row.Error }}</div>
+                        {% if row.ErrorDetail %}
+                        <div class="small text-break mt-2 pt-2 border-top border-danger-subtle" style="white-space: pre-wrap; max-height: 10rem; overflow-y: auto;">錯誤訊息：{{ row.ErrorDetail }}</div>
+                        {% endif %}
+                    </div>
+                    {% endif %}
                 </div>
 
                 <div class="modal-footer bg-light border-0 gap-2">

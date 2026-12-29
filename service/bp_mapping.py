@@ -8,6 +8,7 @@ from modules.auth import login_required
 from modules.db import execute_query
 from modules.task_queue import enqueue_task
 from modules.mapping.mapping import UseMapping as process_and_match_pdfs
+from modules.mapping.failure import check_pdf, explain
 from modules.mapping.page_layout import ascending_pairs
 from modules.mapping.pdf_diff import (highlight_and_bookmark_diffs, build_diff_report, render_shared_diff_pdf,
                                       remove_legacy_review_borders)
@@ -113,7 +114,7 @@ def mapping_page():
     sql_history = """
                     SELECT  MappingRecord.RecordID, Users.Name, DocVersion_Old.FileName AS OldFileName, DocVersion_Old.Version AS OldVersion, 
                             DocVersion_New.FileName AS NewFileName, DocVersion_New.Version AS NewVersion, MappingRecord.Status, dbo.MappingRecord.CreateTime, 
-                            MappingRecord.IsPublish, BackgroundTasks.Status AS TaskStatus, BackgroundTasks.StartedAt, BackgroundTasks.FinishedAt
+                            MappingRecord.IsPublish, BackgroundTasks.Status AS TaskStatus, BackgroundTasks.StartedAt, BackgroundTasks.FinishedAt, BackgroundTasks.ErrorMessage
                     FROM MappingRecord INNER JOIN Users ON MappingRecord.Creator = Users.ID 
                     LEFT OUTER JOIN DocVersion AS DocVersion_Old ON MappingRecord.OldDocID = DocVersion_Old.ID 
                     LEFT OUTER JOIN DocVersion AS DocVersion_New ON MappingRecord.NewDocID = DocVersion_New.ID
@@ -125,11 +126,13 @@ def mapping_page():
         rid = row['RecordID']
         json_path = os.path.join(current_app.root_path, Mapping_Folder, rid, f"{rid}.json")
         row['DiffPages'] = 'ERROR' 
+        error = None
         if os.path.exists(json_path):
             try:
                 with open(json_path, 'r', encoding='utf-8') as jf:
                     data = json.load(jf)
                     row['DiffPages'] = data.get("status", "ERROR")
+                    error = data.get("error")
             except Exception:
                 pass
         else:
@@ -137,6 +140,8 @@ def mapping_page():
                 row['DiffPages'] = 'SUCCESS'
             else:
                 row['DiffPages'] = 'PROCESSING'
+        if row['DiffPages'] == 'ERROR' and not row['Status']:
+            row['Error'], row['ErrorDetail'] = explain(error or row.get('ErrorMessage'))
     return render_template('mapping.html',files=docVersion,history=history)
 
 
@@ -155,6 +160,9 @@ def run_mapping_background(app, record_id, old_pdf_path, new_pdf_path, csv_resul
                 meta_data["status"] = "PROCESSING"
                 with open(json_path, 'w', encoding='utf-8') as jf:
                     json.dump(meta_data, jf, ensure_ascii=False, indent=4)
+
+            check_pdf("舊版", old_pdf_path)
+            check_pdf("新版", new_pdf_path)
 
             # 取得舊版與新版空白頁碼
             old_blanks = get_blanks(old_pdf_path)
@@ -241,6 +249,7 @@ def run_mapping_background(app, record_id, old_pdf_path, new_pdf_path, csv_resul
                         except Exception:
                             pass
                 meta_data["status"] = "ERROR"
+                meta_data["error"] = str(e) or type(e).__name__
                 with open(json_path, 'w', encoding='utf-8') as jf:
                     json.dump(meta_data, jf, ensure_ascii=False, indent=4)
             except Exception as je:
